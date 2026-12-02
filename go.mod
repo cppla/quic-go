@@ -1,6 +1,6 @@
 module github.com/apernet/quic-go
 
-go 1.27.2
+go 1.27.4
 
 // Preserve the shared uTLS module identity. See FORK.md for the maintained patch queue.
 replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261009031926-14c2a4cb1403
@@ -19,7 +19,7 @@ require (
 
 require (
 	github.com/jordanlewis/gcassert v0.0.0-20250430164644-389ef753e22e // indirect
-	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/molecule-man/go-brrr v1.2.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
 	golang.org/x/mod v0.41.0 // indirect

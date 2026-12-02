@@ -25,7 +25,10 @@ patches, selected under the original `github.com/refraction-networking/utls`
 module identity. Go ignores dependency-module replacements, so consumers
 must carry **both** replacements in their own root module. This repository's
 `go.mod` and nested integration-test modules pin the uTLS replacement for
-standalone validation. Builds require Go 1.27.2 or a reviewed successor.
+standalone validation. Builds require Go 1.27.4 or a reviewed successor.
+The root and integration modules select klauspost/compress v1.20.2 for
+GO-2026-6865. The minimum Go version includes the fixes for GO-2026-6809
+and GO-2026-6859.
 
 ## Local patch queue
 
@@ -101,7 +104,7 @@ an existing fixed profile.
    revision; a module-level query is not a reachability scan or proof of safety.
 
 Core upstream unit, integration, lint and cross-compilation workflows are
-retained, with Go 1.27.2 as the supported minimum and actual Linux race testing.
+retained, with Go 1.27.4 as the supported minimum and actual Linux race testing.
 The linter is pinned to v2.14.0 for Go 1.27 export-data compatibility. Narrow
 inherited lint repairs are formatting, unused private declarations, explicit
 unknown-parameter fallthrough and documented legacy compatibility fields;

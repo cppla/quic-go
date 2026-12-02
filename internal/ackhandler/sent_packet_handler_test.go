@@ -1397,9 +1397,10 @@ func TestSentPacketHandlerSpuriousLossStats(t *testing.T) {
 	for i := range 9 {
 		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
 		frames := []Frame{{Frame: &wire.PingFrame{}}}
-		if i == 2 {
+		switch i {
+		case 2:
 			frames = nil // ACK-only packet
-		} else if i == 3 {
+		case 3:
 			frames = []Frame{{Frame: &wire.PathChallengeFrame{}, Handler: &customFrameHandler{}}}
 		}
 		sph.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, frames, protocol.Encryption1RTT, protocol.ECNNon, protocol.ByteCount(1000+i), i == 1, i == 3)

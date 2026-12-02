@@ -1,6 +1,6 @@
 module test
 
-go 1.27.2
+go 1.27.4
 
 replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261009031926-14c2a4cb1403
 
@@ -8,7 +8,7 @@ replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20
 require github.com/apernet/quic-go v0.21.0
 
 require (
-	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/molecule-man/go-brrr v1.2.0 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/refraction-networking/utls v1.8.3-0.20261006222701-ff1b50fbbe9a // indirect

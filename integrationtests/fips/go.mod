@@ -1,6 +1,6 @@
 module github.com/apernet/quic-go/integrationtests/fips
 
-go 1.27.2
+go 1.27.4
 
 replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261009031926-14c2a4cb1403
 
@@ -11,7 +11,7 @@ require (
 )
 
 require (
-	github.com/klauspost/compress v1.20.1 // indirect
+	github.com/klauspost/compress v1.20.2 // indirect
 	github.com/molecule-man/go-brrr v1.2.0 // indirect
 	github.com/refraction-networking/utls v1.8.3-0.20261006222701-ff1b50fbbe9a // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
