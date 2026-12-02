@@ -50,6 +50,18 @@ standalone validation. Builds require Go 1.27.2 or a reviewed successor.
   This repairs unsafe publication of the new path without caching stale
   addresses, disabling migration or changing handshake profiles. Regression
   tests cover gated publication and concurrent metadata access on real paths.
+- Backport the upstream send-queue wake-up and blocked-write reset fixes
+  ([#6223](https://github.com/quic-go/quic-go/pull/6223),
+  [#6157](https://github.com/quic-go/quic-go/pull/6157)), and ignore
+  Content-Length for tunnel framing on successful HTTP/3 CONNECT
+  ([#6238](https://github.com/quic-go/quic-go/pull/6238)).
+- Count lost packets and bytes in the ACK handler, independently of the
+  congestion controller. ECN congestion marks are excluded
+  ([#6169](https://github.com/quic-go/quic-go/pull/6169)). Reordered ACKs
+  and ACKs covering only previously lost packets can correct both totals
+  while the loss is still in the bounded application-data history
+  ([#5895](https://github.com/quic-go/quic-go/pull/5895),
+  [#5900](https://github.com/quic-go/quic-go/pull/5900)).
 
 The native cache is the fork's explicit opt-in; the incompatible standard
 `tls.Config.ClientSessionCache` is not translated. Callers should allocate a

@@ -1266,11 +1266,12 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	cong.EXPECT().OnPacketAcked(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).AnyTimes()
 	cong.EXPECT().MaybeExitSlowStart().AnyTimes()
 	ecnHandler := NewMockECNHandler(mockCtrl)
+	connStats := &utils.ConnectionStats{}
 	sph := NewSentPacketHandler(
 		0,
 		1200,
 		utils.NewRTTStats(),
-		&utils.ConnectionStats{},
+		connStats,
 		true,
 		false,
 		nil,
@@ -1325,6 +1326,8 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.Equal(t, []protocol.PacketNumber{pns[0]}, packets.Lost)
+	require.Equal(t, uint64(1), connStats.PacketsLost.Load())
+	require.Equal(t, uint64(1200), connStats.BytesLost.Load())
 
 	// The second packet is still outstanding.
 	// Receive a (delayed) ACK for it.
@@ -1365,6 +1368,144 @@ func TestSentPacketHandlerECN(t *testing.T) {
 	)
 	_, err = sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns[0])}, protocol.Encryption1RTT, now.Add(100*time.Millisecond))
 	require.NoError(t, err)
+}
+
+func TestSentPacketHandlerECNCongestionLossStats(t *testing.T) {
+	connStats := &utils.ConnectionStats{}
+	sph := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), connStats, true, true, nil, protocol.PerspectiveClient, false, nil, utils.DefaultLogger).(*sentPacketHandler)
+	now := monotime.Now()
+	var pns []protocol.PacketNumber
+	for range 2 {
+		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
+		sph.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, sph.ECNMode(true), 1200, false, false)
+		pns = append(pns, pn)
+	}
+
+	window := sph.congestion.GetCongestionWindow()
+	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns...), ECT0: 1, ECNCE: 1}, protocol.Encryption1RTT, now.Add(time.Second))
+	require.NoError(t, err)
+	require.Less(t, sph.congestion.GetCongestionWindow(), window)
+	require.Zero(t, connStats.PacketsLost.Load())
+	require.Zero(t, connStats.BytesLost.Load())
+}
+
+func TestSentPacketHandlerSpuriousLossStats(t *testing.T) {
+	connStats := &utils.ConnectionStats{}
+	sph := NewSentPacketHandler(0, 1200, utils.NewRTTStats(), connStats, true, false, nil, protocol.PerspectiveClient, false, nil, utils.DefaultLogger)
+	now := monotime.Now()
+	var pns []protocol.PacketNumber
+	for i := range 9 {
+		pn := sph.PopPacketNumber(protocol.Encryption1RTT)
+		frames := []Frame{{Frame: &wire.PingFrame{}}}
+		if i == 2 {
+			frames = nil // ACK-only packet
+		} else if i == 3 {
+			frames = []Frame{{Frame: &wire.PathChallengeFrame{}, Handler: &customFrameHandler{}}}
+		}
+		sph.SentPacket(now, pn, protocol.InvalidPacketNumber, nil, frames, protocol.Encryption1RTT, protocol.ECNNon, protocol.ByteCount(1000+i), i == 1, i == 3)
+		pns = append(pns, pn)
+	}
+
+	// The first five packets cross the loss threshold. Only packets 0 and 4 count.
+	now = now.Add(time.Second)
+	_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns[7])}, protocol.Encryption1RTT, now)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), connStats.PacketsLost.Load())
+	require.Equal(t, uint64(2004), connStats.BytesLost.Load())
+
+	// Acknowledge both probes, the ACK-only packet, and one of the two counted losses.
+	ack := &wire.AckFrame{AckRanges: ackRanges(pns[0], pns[1], pns[2], pns[3], pns[5], pns[6], pns[7], pns[8])}
+	for range 2 {
+		_, err = sph.ReceivedAck(ack, protocol.Encryption1RTT, now)
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), connStats.PacketsLost.Load())
+		require.Equal(t, uint64(1004), connStats.BytesLost.Load())
+	}
+}
+
+func TestSentPacketHandlerLateACKLossStats(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ackIndex   int
+		newlyAcked bool
+	}{
+		{"only lost packet newly acknowledged", 5, false},
+		{"reordered ACK for only a lost packet", 0, false},
+		{"reordered ACK with an outstanding packet", 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stats := &utils.ConnectionStats{}
+			rttStats := utils.NewRTTStats()
+			sph := NewSentPacketHandler(0, 1200, rttStats, stats, true, false, nil, protocol.PerspectiveClient, false, nil, utils.DefaultLogger).(*sentPacketHandler)
+			start := monotime.Now()
+			var pns [6]protocol.PacketNumber
+			for i := range pns {
+				pns[i] = sph.PopPacketNumber(protocol.Encryption1RTT)
+				sph.SentPacket(start.Add(time.Duration(i)*time.Millisecond), pns[i], protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 1000, false, false)
+			}
+			now := start.Add(time.Second)
+			_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns[5])}, protocol.Encryption1RTT, now)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), stats.PacketsLost.Load())
+			require.Equal(t, uint64(3000), stats.BytesLost.Load())
+
+			mockCtrl := gomock.NewController(t)
+			cc := mocks.NewMockSendAlgorithmWithDebugInfos(mockCtrl)
+			sph.congestion = cc
+			sph.ecnTracker = NewMockECNHandler(mockCtrl)
+			rtt := rttStats.LatestRTT()
+			ack := &wire.AckFrame{AckRanges: ackRanges(pns[0])}
+			if tc.ackIndex != 0 {
+				ack.AckRanges = ackRanges(pns[0], pns[tc.ackIndex])
+			}
+			if tc.newlyAcked {
+				cc.EXPECT().MaybeExitSlowStart()
+				cc.EXPECT().OnPacketAcked(pns[tc.ackIndex], protocol.ByteCount(1000), gomock.Any(), gomock.Any())
+			}
+			for i := range 2 {
+				acked, err := sph.ReceivedAck(ack, protocol.Encryption1RTT, now.Add(time.Duration(i+1)*time.Millisecond))
+				require.NoError(t, err)
+				require.Equal(t, tc.newlyAcked && i == 0, acked)
+				require.Equal(t, uint64(2), stats.PacketsLost.Load())
+				require.Equal(t, uint64(2000), stats.BytesLost.Load())
+				require.Equal(t, rtt, rttStats.LatestRTT())
+			}
+		})
+	}
+}
+
+func TestSentPacketHandlerEvictedLossStats(t *testing.T) {
+	stats := &utils.ConnectionStats{}
+	rttStats := utils.NewRTTStats()
+	sph := NewSentPacketHandler(0, 1200, rttStats, stats, true, false, nil, protocol.PerspectiveClient, false, nil, utils.DefaultLogger).(*sentPacketHandler)
+	start := monotime.Now()
+	historySize := sph.lostPackets.maxLength
+	pns := make([]protocol.PacketNumber, historySize+packetThreshold+1)
+	for i := range pns {
+		pns[i] = sph.PopPacketNumber(protocol.Encryption1RTT)
+		sph.SentPacket(start, pns[i], protocol.InvalidPacketNumber, nil, []Frame{{Frame: &wire.PingFrame{}}}, protocol.Encryption1RTT, protocol.ECNNon, 1000, false, false)
+	}
+
+	receiveAck := func(now monotime.Time, pns ...protocol.PacketNumber) {
+		t.Helper()
+		_, err := sph.ReceivedAck(&wire.AckFrame{AckRanges: ackRanges(pns...)}, protocol.Encryption1RTT, now)
+		require.NoError(t, err)
+	}
+	now := start.Add(100 * time.Millisecond)
+	last := pns[len(pns)-1]
+	receiveAck(now, last)
+	require.Equal(t, uint64(historySize+1), stats.PacketsLost.Load())
+	// The oldest loss was evicted. Only the next loss can still be corrected.
+	receiveAck(now, pns[0], pns[1])
+	require.Equal(t, uint64(historySize), stats.PacketsLost.Load())
+	require.Equal(t, uint64(1000*historySize), stats.BytesLost.Load())
+
+	// A duplicate ACK also expires history after three PTOs.
+	now = start.Add(3*rttStats.PTO(false) + time.Millisecond)
+	receiveAck(now, last)
+	receiveAck(now, pns[2])
+	require.Equal(t, uint64(historySize), stats.PacketsLost.Load())
+	require.Equal(t, uint64(1000*historySize), stats.BytesLost.Load())
 }
 
 func TestSentPacketHandlerPathProbe(t *testing.T) {

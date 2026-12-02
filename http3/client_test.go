@@ -8,6 +8,7 @@ import (
 	mrand "math/rand/v2"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -318,6 +319,49 @@ func TestClientRequestLengthLimit(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
+	}
+}
+
+func TestClientConnectResponseContentLength(t *testing.T) {
+	for _, tt := range []struct {
+		name, method string
+		status       int
+		wantErr      error
+	}{
+		{"established", http.MethodConnect, http.StatusOK, nil},
+		{"established_204", http.MethodConnect, http.StatusNoContent, nil},
+		{"denied", http.MethodConnect, http.StatusForbidden, errTooMuchData},
+		{"ordinary_response", http.MethodGet, http.StatusOK, errTooMuchData},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var headers bytes.Buffer
+			enc := qpack.NewEncoder(&headers)
+			require.NoError(t, enc.WriteField(qpack.HeaderField{Name: ":status", Value: strconv.Itoa(tt.status)}))
+			require.NoError(t, enc.WriteField(qpack.HeaderField{Name: "content-length", Value: "3"}))
+			wire := (&headersFrame{Length: uint64(headers.Len())}).Append(nil)
+			wire = append(wire, headers.Bytes()...)
+			wire = append(wire, getDataFrame([]byte("foobar"))...)
+
+			ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(2*time.Second))
+			defer cancel()
+			client, server := newConnPair(t)
+			go func() {
+				if stream, err := server.AcceptStream(ctx); err == nil {
+					stream.Write(wire)
+					stream.Close()
+				}
+			}()
+			req := httptest.NewRequestWithContext(ctx, tt.method, "https://example.org", nil)
+			resp, err := (&Transport{}).NewClientConn(client).RoundTrip(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, tt.status, resp.StatusCode)
+			body, err := io.ReadAll(resp.Body)
+			require.ErrorIs(t, err, tt.wantErr)
+			if tt.wantErr == nil {
+				require.Equal(t, "foobar", string(body))
+			}
+		})
 	}
 }
 

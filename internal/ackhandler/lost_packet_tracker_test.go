@@ -15,9 +15,9 @@ func TestLostPacketTracker(t *testing.T) {
 	lt := newLostPacketTracker(4)
 
 	start := monotime.Now()
-	lt.Add(1, start)
-	lt.Add(5, start.Add(time.Second))
-	lt.Add(8, start.Add(2*time.Second))
+	lt.Add(1, start, 1000)
+	lt.Add(5, start.Add(time.Second), 1100)
+	lt.Add(8, start.Add(2*time.Second), 1200)
 	require.Equal(t, map[protocol.PacketNumber]monotime.Time{
 		1: start,
 		5: start.Add(time.Second),
@@ -25,8 +25,8 @@ func TestLostPacketTracker(t *testing.T) {
 	}, maps.Collect(lt.All()))
 
 	// Lose 2 more packets. The first one should be removed.
-	lt.Add(10, start.Add(3*time.Second))
-	lt.Add(11, start.Add(4*time.Second))
+	lt.Add(10, start.Add(3*time.Second), 1300)
+	lt.Add(11, start.Add(4*time.Second), 1400)
 	require.Equal(t, map[protocol.PacketNumber]monotime.Time{
 		5:  start.Add(time.Second),
 		8:  start.Add(2 * time.Second),
@@ -34,8 +34,8 @@ func TestLostPacketTracker(t *testing.T) {
 		11: start.Add(4 * time.Second),
 	}, maps.Collect(lt.All()))
 
-	lt.Delete(5)
-	lt.Delete(10)
+	require.Equal(t, protocol.ByteCount(1100), lt.Delete(5))
+	require.Equal(t, protocol.ByteCount(1300), lt.Delete(10))
 	require.Equal(t, map[protocol.PacketNumber]monotime.Time{
 		8:  start.Add(2 * time.Second),
 		11: start.Add(4 * time.Second),
@@ -54,10 +54,10 @@ func TestLostPacketTrackerDeleteBefore(t *testing.T) {
 	}
 
 	start := monotime.Now()
-	lt.Add(1, start)
-	lt.Add(5, start.Add(time.Second))
-	lt.Add(8, start.Add(2*time.Second))
-	lt.Add(10, start.Add(3*time.Second))
+	lt.Add(1, start, 1000)
+	lt.Add(5, start.Add(time.Second), 1100)
+	lt.Add(8, start.Add(2*time.Second), 1200)
+	lt.Add(10, start.Add(3*time.Second), 1300)
 
 	require.Equal(t, []protocol.PacketNumber{1, 5, 8, 10}, trackedPackets(lt))
 
