@@ -421,6 +421,114 @@ func TestSendStreamLargeTryWriteAll(t *testing.T) {
 	}
 }
 
+func TestSendStreamTryWriteAllPacketizationAndLoss(t *testing.T) {
+	const streamID protocol.StreamID = 42
+	const size = (128 << 10) + 37
+	fc := newTestStreamFlowControllerWithSendWindow(streamID, size)
+	sender := NewMockStreamSender(gomock.NewController(t))
+	str := newSendStream(context.Background(), streamID, sender, fc, false)
+	data := make([]byte, size)
+	for i := range data {
+		data[i] = byte(i ^ (i >> 8))
+	}
+
+	// Include an ordinary buffered write in the reservation, then exhaust the window.
+	sender.EXPECT().onHasStreamData(streamID, str).Times(3)
+	n, err := str.Write(data[:7])
+	require.NoError(t, err)
+	require.Equal(t, 7, n)
+	buf := slices.Clone(data[n:])
+	require.NoError(t, str.TryWriteAll(buf))
+	clear(buf)
+	require.Zero(t, fc.SendWindowSize())
+	require.ErrorIs(t, str.TryWriteAll([]byte{1}), ErrWouldBlock)
+	require.NoError(t, str.Close())
+
+	// Keep the first packet in the retransmission queue while the rest are ACKed.
+	var offset, lostLen protocol.ByteCount
+	for offset < size {
+		frame, blocked, more := str.popStreamFrame(1200, protocol.Version1)
+		f := frame.Frame
+		require.NotNil(t, f)
+		require.Equal(t, streamID, f.StreamID)
+		require.Equal(t, offset, f.Offset)
+		require.Positive(t, f.DataLen())
+		require.LessOrEqual(t, f.Length(protocol.Version1), protocol.ByteCount(1200))
+		require.Equal(t, protocol.MaxPacketBufferSize, cap(f.Data))
+		offset += f.DataLen()
+		require.LessOrEqual(t, offset, protocol.ByteCount(size))
+		require.Equal(t, data[f.Offset:offset], f.Data)
+		require.Equal(t, offset < size, more)
+		require.Equal(t, offset == size, f.Fin)
+		if more {
+			require.Nil(t, blocked)
+		} else {
+			require.Equal(t, &wire.StreamDataBlockedFrame{StreamID: streamID, MaximumStreamData: size}, blocked)
+		}
+		if f.Offset == 0 {
+			sender.EXPECT().onHasStreamRetransmission(streamID, str)
+			lostLen = f.DataLen()
+			frame.Handler.OnLost(f)
+		} else {
+			frame.Handler.OnAcked(f)
+		}
+	}
+
+	// A smaller retransmission budget forces the lost packet to split again.
+	sender.EXPECT().onStreamCompleted(streamID)
+	for offset = 0; offset < lostLen; {
+		frame, more := str.popRetransmissionFrame(500, protocol.Version1)
+		f := frame.Frame
+		require.NotNil(t, f)
+		require.Equal(t, offset, f.Offset)
+		require.Positive(t, f.DataLen())
+		require.False(t, f.Fin)
+		offset += f.DataLen()
+		require.LessOrEqual(t, offset, lostLen)
+		require.Equal(t, data[f.Offset:offset], f.Data)
+		require.Equal(t, offset < lostLen, more)
+		frame.Handler.OnAcked(f)
+	}
+	require.Zero(t, str.numOutstandingFrames)
+	require.Equal(t, protocol.ByteCount(size), fc.bytesSent)
+	require.Equal(t, protocol.MaxByteCount-protocol.ByteCount(size), fc.connection.SendWindowSize())
+}
+
+type tryWriteAllBenchmarkSender struct{ streamSender }
+
+func (tryWriteAllBenchmarkSender) onHasStreamData(protocol.StreamID, *SendStream) {}
+
+// Measure copying, packetization, flow control and ACK handling without network or TLS work.
+func BenchmarkSendStreamTryWriteAllPacketization(b *testing.B) {
+	for _, size := range []int{1 << 10, 16 << 10, 128 << 10, 256 << 10} {
+		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
+			fc := newTestStreamFlowControllerWithSendWindow(42, protocol.MaxByteCount)
+			str := newSendStream(context.Background(), 42, tryWriteAllBenchmarkSender{}, fc, false)
+			data := make([]byte, size)
+			b.ReportAllocs()
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				if err := str.TryWriteAll(data); err != nil {
+					b.Fatal(err)
+				}
+				sent := 0
+				for more := true; more; {
+					frame, _, hasMore := str.popStreamFrame(1200, protocol.Version1)
+					if frame.Frame == nil {
+						b.Fatal("expected a STREAM frame")
+					}
+					sent += len(frame.Frame.Data)
+					frame.Handler.OnAcked(frame.Frame)
+					more = hasMore
+				}
+				if sent != size {
+					b.Fatalf("sent %d bytes, expected %d", sent, size)
+				}
+			}
+		})
+	}
+}
+
 func TestSendStreamResetFinalSizeIncludesReservedData(t *testing.T) {
 	const streamID protocol.StreamID = 42
 
@@ -873,6 +981,8 @@ func TestSendStreamCloseForShutdown(t *testing.T) {
 		}()
 
 		synctest.Wait()
+		// A nonblocking write cannot overtake the pending write.
+		require.ErrorIs(t, str.TryWriteAll([]byte("other")), ErrWouldBlock)
 		str.closeForShutdown(assert.AnError)
 
 		synctest.Wait()

@@ -48,19 +48,85 @@ func (r *countingByteReader) Reset() {
 }
 
 type frameParser struct {
-	r         io.Reader
-	streamID  quic.StreamID
-	closeConn func(quic.ApplicationErrorCode, string) error
+	r             io.Reader
+	streamID      quic.StreamID
+	closeConn     func(quic.ApplicationErrorCode, string) error
+	header        [frameHeaderLen]byte
+	headerRead    int
+	skipRemaining int64
+}
+
+// readHeader fetches the first two bytes together. DATA, HEADERS and
+// most control frames have a single-byte type. Leave the payload unread.
+func (p *frameParser) readHeader() (typ, length uint64, headerLen int, err error) {
+	h := p.header[:]
+	if p.headerRead != 0 {
+		return p.completeHeader(p.headerRead)
+	}
+	n, err := io.ReadFull(p.r, h[:2])
+	if err != nil {
+		p.headerRead = n
+		return 0, 0, 0, err
+	}
+	if h[0] >= 64 {
+		return p.completeHeader(2)
+	}
+	if h[1] < 64 {
+		return uint64(h[0]), uint64(h[1]), 2, nil
+	}
+	headerLen = 1 + 1<<(h[1]>>6)
+	n, err = io.ReadFull(p.r, h[2:headerLen])
+	if err != nil {
+		p.headerRead = 2 + n
+		return 0, 0, 0, err
+	}
+	length, _, _ = quicvarint.Parse(h[1:headerLen])
+	return uint64(h[0]), length, headerLen, nil
+}
+
+// completeHeader handles partial reads and multi-byte frame types.
+func (p *frameParser) completeHeader(have int) (typ, length uint64, headerLen int, err error) {
+	h := p.header[:]
+	typeLen := 1 << (h[0] >> 6)
+	if have <= typeLen {
+		n, err := io.ReadFull(p.r, h[have:typeLen+1])
+		if err != nil {
+			p.headerRead = have + n
+			return 0, 0, 0, err
+		}
+		have = typeLen + 1
+	}
+	headerLen = typeLen + 1<<(h[typeLen]>>6)
+	if have < headerLen {
+		n, err := io.ReadFull(p.r, h[have:headerLen])
+		if err != nil {
+			p.headerRead = have + n
+			return 0, 0, 0, err
+		}
+	}
+	p.headerRead = 0
+	typ, _, _ = quicvarint.Parse(h[:typeLen])
+	length, _, _ = quicvarint.Parse(h[typeLen:headerLen])
+	return typ, length, headerLen, nil
+}
+
+func (p *frameParser) payloadReader(headerLen int) *countingByteReader {
+	return &countingByteReader{Reader: quicvarint.NewReader(p.r), NumRead: headerLen}
 }
 
 func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
-	r := &countingByteReader{Reader: quicvarint.NewReader(p.r)}
 	for {
-		t, err := quicvarint.Read(r)
-		if err != nil {
-			return nil, err
+		if p.skipRemaining > 0 {
+			n, err := io.CopyN(io.Discard, p.r, p.skipRemaining)
+			p.skipRemaining -= n
+			if err != nil {
+				return nil, err
+			}
 		}
-		l, err := quicvarint.Read(r)
+		t, l, headerLen, err := p.readHeader()
+		if err == io.ErrUnexpectedEOF {
+			return nil, io.EOF
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -71,7 +137,7 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
 					Raw: qlog.RawInfo{
-						Length:        int(l) + r.NumRead,
+						Length:        int(l) + headerLen,
 						PayloadLength: int(l),
 					},
 					Frame: qlog.Frame{Frame: qlog.DataFrame{}},
@@ -81,15 +147,15 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 		case 0x1: // HEADERS
 			return &headersFrame{
 				Length:    l,
-				headerLen: r.NumRead,
+				headerLen: headerLen,
 			}, nil
 		case 0x4: // SETTINGS
-			return parseSettingsFrame(r, l, p.streamID, qlogger)
+			return parseSettingsFrame(p.payloadReader(headerLen), l, p.streamID, qlogger)
 		case 0x3: // unsupported: CANCEL_PUSH
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: r.NumRead, PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.CancelPushFrame{}},
 				})
 			}
@@ -97,21 +163,21 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: r.NumRead, PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.PushPromiseFrame{}},
 				})
 			}
 		case 0x7: // GOAWAY
-			return parseGoAwayFrame(r, l, p.streamID, qlogger)
+			return parseGoAwayFrame(p.payloadReader(headerLen), l, p.streamID, qlogger)
 		case 0xf0700: // PRIORITY_UPDATE for a request stream
-			return parsePriorityUpdateFrame(r, l, p.streamID, qlogger)
+			return parsePriorityUpdateFrame(p.payloadReader(headerLen), l, p.streamID, qlogger)
 		case 0xf0701: // PRIORITY_UPDATE for a push stream
 			return nil, errPriorityUpdateForPush
 		case 0xd: // unsupported: MAX_PUSH_ID
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: r.NumRead, PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.MaxPushIDFrame{}},
 				})
 			}
@@ -119,7 +185,7 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: r.NumRead + int(l), PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen + int(l), PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.ReservedFrame{Type: t}},
 				})
 			}
@@ -130,17 +196,15 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: r.NumRead, PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.UnknownFrame{Type: t}},
 				})
 			}
 		}
 
-		// skip over the payload
-		if _, err := io.CopyN(io.Discard, r, int64(l)); err != nil {
-			return nil, err
-		}
-		r.Reset()
+		// A timeout while discarding an extension must not turn its
+		// remaining payload into the next frame header.
+		p.skipRemaining = int64(l)
 	}
 }
 
@@ -154,8 +218,9 @@ func (f *dataFrame) Append(b []byte) []byte {
 }
 
 type headersFrame struct {
-	Length    uint64
-	headerLen int // number of bytes read for type and length field
+	Length      uint64
+	headerLen   int                 // number of bytes read for type and length field
+	interrupted *interruptedTrailer // non-nil only after a trailer read error
 }
 
 func (f *headersFrame) Append(b []byte) []byte {

@@ -46,7 +46,8 @@ type ReceiveStream struct {
 	reliableSize protocol.ByteCount
 
 	readChan chan struct{}
-	readOnce chan struct{} // cap: 1, to protect against concurrent use of Read
+	reading  bool
+	readWait *sync.Cond
 	deadline monotime.Time
 
 	flowController *streamFlowController
@@ -68,7 +69,6 @@ func newReceiveStream(
 		flowController: flowController,
 		frameQueue:     newFrameSorter(),
 		readChan:       make(chan struct{}, 1),
-		readOnce:       make(chan struct{}, 1),
 		finalOffset:    protocol.MaxByteCount,
 	}
 }
@@ -107,20 +107,36 @@ func (s *ReceiveStream) SetReceiveFinalSizeCallback(callback func(int64)) {
 	s.mutex.Unlock()
 }
 
+// Read and Peek temporarily release mutex while waiting for data. Allow
+// only one of them to wait on readChan at a time. The usual single reader
+// needs no extra lock or channel.
+func (s *ReceiveStream) lockRead() {
+	s.mutex.Lock()
+	for s.reading {
+		if s.readWait == nil {
+			s.readWait = sync.NewCond(&s.mutex)
+		}
+		s.readWait.Wait()
+	}
+	s.reading = true
+}
+
+func (s *ReceiveStream) unlockRead() {
+	s.reading = false
+	if s.readWait != nil {
+		s.readWait.Signal()
+	}
+	s.mutex.Unlock()
+}
+
 // Read reads data from the stream.
 // Read can be made to time out using [ReceiveStream.SetReadDeadline].
 // If the stream was canceled, the error is a [StreamError].
 func (s *ReceiveStream) Read(p []byte) (int, error) {
-	// Concurrent use of Read is not permitted (and doesn't make any sense),
-	// but sometimes people do it anyway.
-	// Make sure that we only execute one call at any given time to avoid hard to debug failures.
-	s.readOnce <- struct{}{}
-	defer func() { <-s.readOnce }()
-
-	s.mutex.Lock()
+	s.lockRead()
 	queuedStreamWindowUpdate, queuedConnWindowUpdate, n, err := s.readImpl(p)
 	completed := s.isNewlyCompleted()
-	s.mutex.Unlock()
+	s.unlockRead()
 
 	if completed {
 		s.sender.onStreamCompleted(s.streamID)
@@ -241,8 +257,8 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 		s.readPos += protocol.ByteCount(m)
 		bytesRead += m
 
-		if s.isRemoteCancellationEffective() {
-			s.flowController.Abandon()
+		if s.isRemoteCancellationEffective() && s.flowController.Abandon() {
+			hasConnWindowUpdate = true
 		}
 
 		if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsLast {
@@ -277,17 +293,13 @@ func (s *ReceiveStream) Peek(b []byte) (int, error) {
 		return 0, nil
 	}
 
-	// prevent concurrent use with Read
-	s.readOnce <- struct{}{}
-	defer func() { <-s.readOnce }()
+	s.lockRead()
+	defer s.unlockRead()
 
 	return s.peekImpl(b)
 }
 
 func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
-	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
 	var deadlineTimer *time.Timer
 
 	for {
@@ -401,13 +413,17 @@ func (s *ReceiveStream) CancelRead(errorCode StreamErrorCode) {
 	s.mutex.Lock()
 	queuedNewControlFrame := s.cancelReadImpl(errorCode)
 	completed := s.isNewlyCompleted()
+	// Return credit before scheduling STOP_SENDING. After RESET_STREAM_AT
+	// there is no STOP_SENDING, so MAX_DATA needs its own wakeup.
+	hasConnWindowUpdate := completed && s.flowController.Abandon()
 	s.mutex.Unlock()
 
 	if queuedNewControlFrame {
 		s.sender.onHasStreamControlFrame(s.streamID, s)
+	} else if hasConnWindowUpdate {
+		s.sender.onHasConnectionData()
 	}
 	if completed {
-		s.flowController.Abandon()
 		s.sender.onStreamCompleted(s.streamID)
 	}
 }
@@ -420,7 +436,12 @@ func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNe
 		return false
 	}
 	s.cancelledLocally = true
-	if s.errorRead || s.cancelledRemotely {
+	if s.errorRead {
+		return false
+	}
+	if s.cancelledRemotely {
+		// A reader may still be waiting for the reliable prefix after RESET_STREAM_AT.
+		s.signalRead()
 		return false
 	}
 	s.queuedStopSending = true
@@ -495,8 +516,13 @@ func (s *ReceiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame,
 	// senders are allowed to reduce the reliable size, but frames might have been reordered
 	if (!s.cancelledRemotely && s.reliableSize == 0) || frame.ReliableSize < s.reliableSize {
 		s.reliableSize = frame.ReliableSize
+		if s.cancelledRemotely {
+			// A shorter reliable prefix can unblock Read or Peek without new stream data.
+			s.signalRead()
+		}
 	}
-	if s.readPos >= s.reliableSize {
+	// A local cancellation discards the reliable prefix too.
+	if s.cancelledLocally || s.readPos >= s.reliableSize {
 		// calling Abandon multiple times is a no-op
 		s.flowController.Abandon()
 	}
@@ -528,6 +554,10 @@ func (s *ReceiveStream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, 
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	// A pending MAX_STREAM_DATA may have become obsolete before packetization.
+	if s.queuedMaxStreamData && (s.cancelledLocally || s.finalOffset != protocol.MaxByteCount) {
+		s.queuedMaxStreamData = false
+	}
 	if !s.queuedStopSending && !s.queuedMaxStreamData {
 		return ackhandler.Frame{}, false, false
 	}

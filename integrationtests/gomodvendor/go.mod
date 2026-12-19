@@ -2,7 +2,7 @@ module test
 
 go 1.27.4
 
-replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261009031926-14c2a4cb1403
+replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261219144719-d4b657d4de2a
 
 // The version doesn't matter here, as we're replacing it with the currently checked out code anyway.
 require github.com/apernet/quic-go v0.21.0

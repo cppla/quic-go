@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"os"
+	"sync"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -41,14 +43,17 @@ type Stream struct {
 	conn        *rawConn
 	frameParser *frameParser
 
-	buf []byte // used as a temporary buffer when writing the HTTP/3 frame headers
+	writeMu sync.Mutex // keep the frame header and payload together
 
 	bytesRemainingInFrame uint64
 
 	qlogger qlogwriter.Recorder
 
-	parseTrailer  func(io.Reader, *headersFrame) error
-	parsedTrailer bool
+	parseTrailer   func(io.Reader, *headersFrame) error
+	pendingTrailer *headersFrame
+	parsedTrailer  bool
+	writeAborted   bool        // protected by writeMu; a partial DATA frame forced a send reset
+	writeHeader    [1 + 8]byte // DATA type and the longest possible length varint
 }
 
 func newStream(
@@ -61,7 +66,6 @@ func newStream(
 	return &Stream{
 		datagramStream: str,
 		conn:           conn,
-		buf:            make([]byte, 16),
 		qlogger:        qlogger,
 		parseTrailer:   parseTrailer,
 		frameParser: &frameParser{
@@ -72,12 +76,39 @@ func newStream(
 	}
 }
 
+func (s *Stream) readTrailer(f *headersFrame) error {
+	if state := f.interrupted; state != nil && state.terminal != nil {
+		return state.terminal
+	}
+	if err := s.parseTrailer(s.datagramStream, f); err != nil {
+		s.pendingTrailer = f
+		err = maybeReplaceError(err)
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			// A failed trailer cannot be retried as a new frame. Drop any
+			// partial payload and preserve the error for subsequent Reads.
+			f.interrupted = &interruptedTrailer{terminal: err}
+		}
+		return err
+	}
+	s.pendingTrailer = nil
+	s.parsedTrailer = true
+	return nil
+}
+
 func (s *Stream) Read(b []byte) (int, error) {
 	if s.bytesRemainingInFrame == 0 {
+		if s.pendingTrailer != nil {
+			return 0, s.readTrailer(s.pendingTrailer)
+		}
 	parseLoop:
 		for {
 			frame, err := s.frameParser.ParseNext(s.qlogger)
 			if err != nil {
+				// ParseNext reports EOF for a short frame header or a skipped
+				// extension cut off by FIN. Only a frame boundary ends the body.
+				if err == io.EOF && (s.frameParser.headerRead != 0 || s.frameParser.skipRemaining != 0) {
+					return 0, io.ErrUnexpectedEOF
+				}
 				if errors.Is(err, errPriorityUpdateForPush) {
 					s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 				}
@@ -95,8 +126,7 @@ func (s *Stream) Read(b []byte) (int, error) {
 					maybeQlogInvalidHeadersFrame(s.qlogger, s.StreamID(), f.Length)
 					return 0, errors.New("additional HEADERS frame received after trailers")
 				}
-				s.parsedTrailer = true
-				return 0, maybeReplaceError(s.parseTrailer(s.datagramStream, f))
+				return 0, s.readTrailer(f)
 			default:
 				s.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeFrameUnexpected), "")
 				// parseNextFrame skips over unknown frame types
@@ -114,6 +144,9 @@ func (s *Stream) Read(b []byte) (int, error) {
 		n, err = s.datagramStream.Read(b)
 	}
 	s.bytesRemainingInFrame -= uint64(n)
+	if err == io.EOF && s.bytesRemainingInFrame != 0 {
+		return n, io.ErrUnexpectedEOF
+	}
 	return n, maybeReplaceError(err)
 }
 
@@ -121,28 +154,86 @@ func (s *Stream) hasMoreData() bool {
 	return s.bytesRemainingInFrame > 0
 }
 
+// Write writes b in a DATA frame. If a write leaves an incomplete frame,
+// the send side is reset. A deadline can be retried at a frame boundary.
 func (s *Stream) Write(b []byte) (int, error) {
-	s.buf = s.buf[:0]
-	s.buf = (&dataFrame{Length: uint64(len(b))}).Append(s.buf)
+	return s.writeDataFrame(b, 0)
+}
+
+// Only the internal request body copier owns writable space before the
+// payload. Public Write inputs have no prefix and must remain untouched.
+func (s *Stream) writeDataFrame(buf []byte, prefix int) (int, error) {
+	b := buf[prefix:]
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.writeAborted {
+		return 0, io.ErrClosedPipe
+	}
+
+	header := (&dataFrame{Length: uint64(len(b))}).Append(s.writeHeader[:0])
 	if s.qlogger != nil {
 		s.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: s.StreamID(),
 			Raw: qlog.RawInfo{
-				Length:        len(s.buf) + len(b),
+				Length:        len(header) + len(b),
 				PayloadLength: len(b),
 			},
 			Frame: qlog.Frame{Frame: qlog.DataFrame{}},
 		})
 	}
-	if _, err := s.writeUnframed(s.buf); err != nil {
+	if prefix >= len(header) {
+		frame := buf[prefix-len(header):]
+		copy(frame, header)
+		n, err := s.writeUnframed(frame)
+		if n < len(frame) {
+			if n > 0 {
+				s.abortDataFrame()
+			}
+			if err == nil {
+				err = io.ErrShortWrite
+			}
+		}
+		return max(0, n-len(header)), err
+	}
+	n, err := s.writeUnframed(header)
+	if err != nil || n != len(header) {
+		if n > 0 && (n < len(header) || len(b) > 0) {
+			s.abortDataFrame()
+		}
+		if err == nil {
+			err = io.ErrShortWrite
+		}
 		return 0, err
 	}
-	return s.writeUnframed(b)
+	n, err = s.writeUnframed(b)
+	if n < len(b) {
+		s.abortDataFrame()
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+	}
+	return n, err
+}
+
+// Called with writeMu held. A new DATA header would become part of the
+// unfinished frame, even if the caller retries just the unwritten bytes.
+func (s *Stream) abortDataFrame() {
+	s.writeAborted = true
+	s.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 }
 
 // TryWriteAll writes b in a DATA frame if the entire frame can be queued immediately.
-// It returns [quic.ErrWouldBlock] without queueing anything otherwise.
+// It returns [quic.ErrWouldBlock] without queueing anything if blocked,
+// or [io.ErrClosedPipe] after an incomplete DATA frame forced a reset.
 func (s *Stream) TryWriteAll(b []byte) error {
+	if !s.writeMu.TryLock() {
+		return quic.ErrWouldBlock
+	}
+	defer s.writeMu.Unlock()
+	if s.writeAborted {
+		return io.ErrClosedPipe
+	}
+
 	data := make([]byte, 0, frameHeaderLen+len(b))
 	data = (&dataFrame{Length: uint64(len(b))}).Append(data)
 	data = append(data, b...)
@@ -205,6 +296,7 @@ type RequestStream struct {
 	sentRequest   bool
 	requestedGzip bool
 	isConnect     bool
+	isHead        bool
 }
 
 func newRequestStream(
@@ -243,7 +335,8 @@ func (s *RequestStream) StreamID() quic.StreamID {
 	return s.str.StreamID()
 }
 
-// Write writes data to the stream.
+// Write writes data to the stream. As with [Stream.Write], a failure in the
+// middle of a DATA frame resets the send side.
 //
 // It can only be used after the request has been sent using [RequestStream.SendRequestHeader].
 func (s *RequestStream) Write(b []byte) (int, error) {
@@ -338,6 +431,7 @@ func (s *RequestStream) sendRequestHeader(req *http.Request) error {
 		s.requestedGzip = true
 	}
 	s.isConnect = req.Method == http.MethodConnect
+	s.isHead = req.Method == http.MethodHead
 	s.sentRequest = true
 	return maybeReplaceError(s.requestWriter.WriteRequestHeader(s.str.datagramStream, req, s.requestedGzip, s.str.StreamID(), s.str.qlogger))
 }
@@ -407,9 +501,15 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 
 	isSuccessfulConnect := s.isConnect && res.StatusCode >= 200 && res.StatusCode < 300
 	bodyLength := res.ContentLength
-	if isSuccessfulConnect {
+	noBody := s.isHead || !bodyAllowedForStatus(res.StatusCode)
+	switch {
+	case isSuccessfulConnect:
 		// RFC 9110, section 9.3.6: DATA carries tunnel bytes after a 2xx CONNECT.
 		bodyLength = -1
+	case noBody:
+		// HEAD and 304 may describe a representation without sending it.
+		// Preserve the metadata on the response.
+		bodyLength = 0
 	}
 	respBody := newResponseBody(s.str, bodyLength, s.reqDone)
 
@@ -419,7 +519,7 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 	if (isInformational || isNoContent || isSuccessfulConnect) && res.ContentLength == -1 {
 		res.ContentLength = 0
 	}
-	if s.requestedGzip && !isSuccessfulConnect && res.Header.Get("Content-Encoding") == "gzip" {
+	if s.requestedGzip && !isSuccessfulConnect && !noBody && res.Header.Get("Content-Encoding") == "gzip" {
 		res.Header.Del("Content-Encoding")
 		res.Header.Del("Content-Length")
 		res.ContentLength = -1

@@ -180,6 +180,17 @@ func (t *Btree[T]) Len() int {
 	return t.len
 }
 
+// ReplaceOnly updates the sole node without reallocating it. It panics if
+// the tree doesn't contain exactly one value, since a new key could change
+// the order of a larger tree.
+func (t *Btree[T]) ReplaceOnly(value T) {
+	if t.len != 1 {
+		panic("tree: ReplaceOnly requires exactly one value")
+	}
+	t.root.Value = value
+	t.values = nil
+}
+
 // Head returns the first value in the tree
 func (t *Btree[T]) Head() *T {
 	if t.root == nil {

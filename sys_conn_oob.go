@@ -5,6 +5,7 @@ package quic
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/netip"
@@ -35,6 +36,21 @@ var _ ipv4.Message = ipv6.Message{}
 
 type batchConn interface {
 	ReadBatch(ms []ipv4.Message, flags int) (int, error)
+}
+
+// On platforms where a batch is always one datagram, use the native UDP
+// method directly. Keep the OOB data and flags for the same ECN / packet
+// info handling as the batched path.
+type singlePacketReader struct{ conn *net.UDPConn }
+
+func (r singlePacketReader) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
+	m := &ms[0]
+	var err error
+	m.N, m.NN, m.Flags, m.Addr, err = r.conn.ReadMsgUDP(m.Buffers[0], m.OOB)
+	if err != nil {
+		return 0, err
+	}
+	return 1, nil
 }
 
 func isECNDisabledUsingEnv() bool {
@@ -109,6 +125,8 @@ func newConn(c OOBCapablePacketConn, supportsDF bool, disableGSO bool) (*oobConn
 	var bc batchConn
 	if ibc, ok := c.(batchConn); ok {
 		bc = ibc
+	} else if udp, ok := c.(*net.UDPConn); ok && batchSize == 1 {
+		bc = singlePacketReader{conn: udp}
 	} else {
 		if _, ok := c.(net.Conn); !ok {
 			return nil, errors.New("quic: OOBCapablePacketConn must implement net.Conn or ReadBatch")
@@ -140,6 +158,10 @@ func newConn(c OOBCapablePacketConn, supportsDF bool, disableGSO bool) (*oobConn
 
 var invalidCmsgOnceV4, invalidCmsgOnceV6 sync.Once
 
+// Like bufio, tolerate occasional empty reads but bound retries if a
+// PacketConn wrapper keeps returning no messages and no error.
+const maxConsecutiveEmptyBatches = 100
+
 func (c *oobConn) ReadPacket() (receivedPacket, error) {
 	if len(c.messages) == int(c.readPos) { // all messages read. Read the next batch of messages.
 		c.messages = c.messages[:batchSize]
@@ -153,7 +175,16 @@ func (c *oobConn) ReadPacket() (receivedPacket, error) {
 		c.readPos = 0
 
 		n, err := c.batchConn.ReadBatch(c.messages, 0)
+		for i := 1; n == 0 && err == nil && i < maxConsecutiveEmptyBatches; i++ {
+			n, err = c.batchConn.ReadBatch(c.messages, 0)
+		}
 		if n == 0 || err != nil {
+			// No message is ready. A retry after a temporary error must
+			// read the socket again, reusing the unconsumed buffers.
+			c.messages = c.messages[:0]
+			if err == nil {
+				err = io.ErrNoProgress
+			}
 			return receivedPacket{}, err
 		}
 		c.messages = c.messages[:n]
@@ -251,7 +282,17 @@ func (c *oobConn) WritePacket(b []byte, addr net.Addr, packetInfoOOB []byte, gso
 			}
 		}
 	}
-	n, _, err := c.WriteMsgUDP(b, oob, addr.(*net.UDPAddr))
+	dst := addr.(*net.UDPAddr)
+	// Use the value-based address API only on bare UDP sockets. Wrappers
+	// may need to inspect every write. Keep the original method for invalid
+	// or unspecified addresses, including ports that would be truncated.
+	if conn, ok := c.OOBCapablePacketConn.(*net.UDPConn); ok && dst != nil && uint(dst.Port) <= 65535 {
+		if ap := dst.AddrPort(); ap.IsValid() && !ap.Addr().Unmap().IsUnspecified() {
+			n, _, err := conn.WriteMsgUDPAddrPort(b, oob, ap)
+			return n, err
+		}
+	}
+	n, _, err := c.WriteMsgUDP(b, oob, dst)
 	return n, err
 }
 

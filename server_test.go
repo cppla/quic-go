@@ -62,7 +62,6 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 	c, err := wrapConn(newUDPConnLocalhost(t), false)
 	require.NoError(t, err)
 	verifySourceAddress := func(net.Addr) bool { return serverOpts.useRetry }
-	config := populateConfig(serverOpts.config)
 	tr := &Transport{Conn: newUDPConnLocalhost(t)}
 	tr.init(true)
 	s := newServer(
@@ -72,7 +71,7 @@ func newTestServer(t *testing.T, serverOpts *serverOpts) *testServer {
 		&statelessResetter{},
 		func(ctx context.Context, _ *ClientInfo) (context.Context, error) { return ctx, nil },
 		&tls.Config{},
-		config,
+		serverOpts.config,
 		serverOpts.eventRecorder,
 		func() {},
 		serverOpts.tokenGeneratorKey,
@@ -831,6 +830,71 @@ func TestServerClose(t *testing.T) {
 		_, err := server.Accept(ctx)
 		require.ErrorIs(t, err, ErrServerClosed)
 		require.ErrorIs(t, err, net.ErrClosed)
+	}
+}
+
+func TestServerAutomaticInitialSize(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		conf *Config
+		size protocol.ByteCount
+		want uint16
+	}{
+		{"minimum", nil, 1200, 1200},
+		{"small", &Config{}, 1250, 1250},
+		{"normal", nil, protocol.InitialPacketSize, protocol.InitialPacketSize},
+		{"large", &Config{}, 1452, protocol.InitialPacketSize},
+		{"explicit_default", &Config{InitialPacketSize: protocol.InitialPacketSize}, 1200, protocol.InitialPacketSize},
+		{"explicit_lower", &Config{InitialPacketSize: 1216}, 1240, 1216},
+		{"explicit_higher", &Config{InitialPacketSize: 1337}, 1250, 1337},
+		{"fixed_profile", &Config{ChromeParrot: true}, 1200, chromeInitialPacketSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := populateServerConfig(tc.conf)
+			before := c.InitialPacketSize
+			selected := c.forInitial(tc.size)
+			require.Equal(t, tc.want, selected.InitialPacketSize)
+			require.Equal(t, before, c.InitialPacketSize)
+			require.Equal(t, before, c.forInitial(1452).InitialPacketSize)
+			if tc.want == before {
+				require.Same(t, c.Config, selected)
+			} else {
+				require.NotSame(t, c.Config, selected)
+			}
+		})
+	}
+}
+
+func TestServerInitialSizeFromClientConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		listener, selected uint16
+	}{
+		{"automatic", 1350, 0},
+		{"explicit", 0, protocol.InitialPacketSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := newConnConstructorRecorder(&connTestHooks{})
+			c := &Config{InitialPacketSize: tc.selected}
+			s := newTestServer(t, &serverOpts{
+				config:  &Config{InitialPacketSize: tc.listener, GetConfigForClient: func(*ClientInfo) (*Config, error) { return c, nil }},
+				newConn: recorder.NewConn,
+			})
+			p := getValidInitialPacket(t, newUDPConnLocalhost(t).LocalAddr(), randConnID(6), randConnID(8))
+			require.Less(t, int(p.Size()), protocol.InitialPacketSize)
+			want := tc.selected
+			if want == 0 {
+				want = uint16(p.Size())
+			}
+			s.handlePacket(p)
+			select {
+			case args := <-recorder.Args():
+				require.Equal(t, want, args.config.InitialPacketSize)
+				require.Equal(t, tc.selected, c.InitialPacketSize)
+			case <-time.After(time.Second):
+				t.Fatal("no connection")
+			}
+		})
 	}
 }
 

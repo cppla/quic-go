@@ -203,15 +203,32 @@ func testConnAndStreamDataBlocked(t *testing.T, limitStream, limitConn bool) {
 
 	var serverStr *quic.ReceiveStream
 	for i := range numBatches {
-		str.SetWriteDeadline(time.Now().Add(rtt))
-		n, err := str.Write(make([]byte, 10000))
-		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
-		require.Equal(t, int(windowSizes[i]), n)
+		// A window update can take longer than the simulated RTT to reach
+		// the sender. Peek waits for this window's bytes without returning
+		// credit, so the sender is still blocked when we expire its write.
+		str.SetWriteDeadline(time.Now().Add(time.Second))
+		done := make(chan struct{})
+		var n int
+		var writeErr error
+		go func() {
+			n, writeErr = str.Write(make([]byte, 10000))
+			close(done)
+		}()
 
 		if i == 0 {
 			serverStr, err = serverConn.AcceptUniStream(ctx)
 			require.NoError(t, err)
 		}
+		serverStr.SetReadDeadline(time.Now().Add(time.Second))
+		want := int(windowSizes[i])
+		peeked, err := serverStr.Peek(make([]byte, want))
+		require.NoError(t, err)
+		require.Equal(t, want, peeked)
+		str.SetWriteDeadline(time.Now())
+		<-done
+		require.ErrorIs(t, writeErr, os.ErrDeadlineExceeded)
+		require.Equal(t, want, n)
+
 		serverStr.SetReadDeadline(time.Now().Add(rtt))
 		n2, err := io.ReadFull(serverStr, make([]byte, 10000))
 		require.ErrorIs(t, err, os.ErrDeadlineExceeded)

@@ -45,6 +45,30 @@ type rejectedPacket struct {
 	hdr *wire.Header
 }
 
+type serverConfig struct {
+	*Config
+	autoPacketSize bool
+}
+
+func populateServerConfig(conf *Config) serverConfig {
+	return serverConfig{
+		Config:         populateConfig(conf),
+		autoPacketSize: conf == nil || (conf.InitialPacketSize == 0 && !conf.ChromeParrot),
+	}
+}
+
+// Before path MTU discovery starts, a larger first flight can be lost in
+// its entirety. Use the client's Initial datagram as a conservative upper
+// bound for the default starting size. The listener is shared by all peers.
+func (c serverConfig) forInitial(size protocol.ByteCount) *Config {
+	if !c.autoPacketSize || size >= protocol.ByteCount(c.InitialPacketSize) {
+		return c.Config
+	}
+	conf := c.Clone()
+	conf.InitialPacketSize = uint16(max(size, protocol.MinInitialPacketSize))
+	return conf
+}
+
 // A Listener of QUIC
 type baseServer struct {
 	tr                        *packetHandlerMap
@@ -52,7 +76,7 @@ type baseServer struct {
 	acceptEarlyConns          bool
 
 	tlsConf *tls.Config
-	config  *Config
+	config  serverConfig
 
 	conn rawConn
 
@@ -258,7 +282,7 @@ func newServer(
 		connContext:               connContext,
 		tr:                        tr,
 		tlsConf:                   tlsConf,
-		config:                    config,
+		config:                    populateServerConfig(config),
 		tokenGenerator:            handshake.NewTokenGenerator(tokenGeneratorKey),
 		maxTokenAge:               maxTokenAge,
 		verifySourceAddress:       verifySourceAddress,
@@ -759,7 +783,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		rtt = token.RTT
 	}
 
-	config := s.config
+	selected := s.config
 	clientInfo := &ClientInfo{
 		RemoteAddr:   p.remoteAddr,
 		AddrVerified: clientAddrVerified,
@@ -771,8 +795,9 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 			s.refuseNewConn(p, hdr)
 			return nil
 		}
-		config = populateConfig(conf)
+		selected = populateServerConfig(conf)
 	}
+	config := selected.forInitial(p.Size())
 
 	var conn *wrappedConn
 	var cancel context.CancelCauseFunc

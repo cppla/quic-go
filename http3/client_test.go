@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"io"
 	mrand "math/rand/v2"
 	"net/http"
@@ -288,6 +289,75 @@ func testClientResponseValidation(t *testing.T, tr *Transport, rsp []byte, expec
 	panic("unreachable")
 }
 
+type finalChunkReader struct {
+	data    []byte
+	maxRead int
+}
+
+func (r *finalChunkReader) Read(p []byte) (int, error) {
+	if len(r.data) == 0 {
+		panic("read after final (n, EOF)")
+	}
+	r.maxRead = max(r.maxRead, len(p))
+	n := copy(p, r.data)
+	r.data = r.data[n:]
+	if len(r.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestRequestBodyBufferTransition(t *testing.T) {
+	for _, size := range []int{1, bodyCopyBufferSize, bulkBodyThreshold - 1, bulkBodyThreshold, bulkBodyThreshold + 1, 3*bulkBodyThreshold + 7} {
+		for _, length := range []int64{-1, int64(size), int64(size - 1)} {
+			t.Run(strconv.Itoa(size)+"/"+strconv.FormatInt(length, 10), func(t *testing.T) {
+				data := make([]byte, size)
+				for i := range data {
+					data[i] = byte(i % 251)
+				}
+				r := &finalChunkReader{data: data}
+				var dst bytes.Buffer
+				// Hide ReaderFrom to exercise the same buffers as a request stream.
+				n, err := copyRequestBody(struct{ io.Writer }{&dst}, &cancelingReader{r: r}, length)
+				require.NoError(t, err)
+				want := size
+				if length >= 0 {
+					want = int(length)
+				}
+				require.Equal(t, int64(want), n)
+				require.True(t, bytes.Equal(data[:want], dst.Bytes()))
+				require.Equal(t, size-want, len(r.data))
+				if length < 0 && size <= bulkBodyThreshold {
+					require.Equal(t, bodyCopyBufferSize, r.maxRead)
+				} else if want > bulkBodyThreshold {
+					require.Equal(t, bulkBodyBufferSize, r.maxRead)
+				}
+			})
+		}
+	}
+}
+
+type limitedBodyWriter int
+
+func (w *limitedBodyWriter) Write(b []byte) (int, error) {
+	n := min(int(*w), len(b))
+	*w -= limitedBodyWriter(n)
+	if n != len(b) {
+		return n, io.ErrClosedPipe
+	}
+	return n, nil
+}
+
+func TestRequestBodyWriteFailure(t *testing.T) {
+	data := make([]byte, 2*bulkBodyThreshold)
+	for _, limit := range []int{41, bulkBodyThreshold + 41} {
+		w := limitedBodyWriter(limit)
+		n, err := copyRequestBody(&w, &cancelingReader{r: bytes.NewReader(data)}, -1)
+		require.ErrorIs(t, err, io.ErrClosedPipe)
+		require.Equal(t, int64(limit), n)
+	}
+}
+
 func TestClientRequestLengthLimit(t *testing.T) {
 	clientConn, serverConn := newConnPair(t)
 
@@ -430,6 +500,91 @@ func testClientExtendedConnect(t *testing.T, enabled bool) {
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
+}
+
+func TestClientExtendedConnectCancellationBeforeSettings(t *testing.T) {
+	clientConn, _ := newConnPair(t)
+	cc := (&Transport{}).NewClientConn(clientConn)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodConnect, "https://localhost", nil)
+	require.NoError(t, err)
+	req.Proto = "connect"
+
+	errChan := make(chan error, 1)
+	go func() {
+		_, err := cc.RoundTrip(req)
+		errChan <- err
+	}()
+	select {
+	case <-errChan:
+		t.Fatal("RoundTrip should have blocked until SETTINGS were received")
+	case <-time.After(scaleDuration(10 * time.Millisecond)):
+	}
+	cancel()
+	select {
+	case err := <-errChan:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("RoundTrip didn't return after canceling the request")
+	}
+	require.NoError(t, cc.Context().Err())
+	require.False(t, cc.hasActiveStreams())
+}
+
+func TestClientConnectionClosedBeforeHandshake(t *testing.T) {
+	// Obtain a ticket so DialEarly can return before the handshake completes.
+	ln, err := quic.ListenEarly(newUDPConnLocalhost(t), getTLSConfig(), &quic.Config{Allow0RTT: true})
+	require.NoError(t, err)
+	defer ln.Close()
+	tlsConf := getTLSClientConfig()
+	tlsConf.ClientSessionCache = tls.NewLRUClientSessionCache(1)
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(3*time.Second))
+	defer cancel()
+	conn, err := quic.Dial(ctx, newUDPConnLocalhost(t), ln.Addr(), tlsConf, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, ok := tlsConf.ClientSessionCache.Get(tlsConf.ServerName)
+		return ok
+	}, time.Second, time.Millisecond)
+	require.NoError(t, conn.CloseWithError(0, ""))
+
+	// The second peer never responds. An ordinary GET must wait for the handshake.
+	peer := newUDPConnLocalhost(t)
+	earlyConn, err := quic.DialEarly(ctx, newUDPConnLocalhost(t), peer.LocalAddr(), tlsConf, nil)
+	require.NoError(t, err)
+	cc := (&Transport{}).NewClientConn(earlyConn)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost", nil)
+	require.NoError(t, err)
+	errChan := make(chan error, 1)
+	go func() {
+		_, err := cc.RoundTrip(req)
+		errChan <- err
+	}()
+	select {
+	case <-errChan:
+		t.Fatal("RoundTrip should have blocked until the handshake completed")
+	case <-time.After(scaleDuration(10 * time.Millisecond)):
+	}
+	require.NoError(t, cc.CloseWithError(1337, "closed during handshake"))
+	select {
+	case err := <-errChan:
+		require.ErrorIs(t, err, context.Cause(cc.Context()))
+		require.NoError(t, ctx.Err())
+	case <-time.After(time.Second):
+		t.Fatal("RoundTrip didn't return after closing the connection")
+	}
+}
+
+func TestClientConnectionClosedAfterHandshake(t *testing.T) {
+	clientConn, _ := newConnPair(t)
+	cc := (&Transport{}).NewClientConn(clientConn)
+	require.NoError(t, cc.CloseWithError(1337, "closed after handshake"))
+	req, err := http.NewRequest(http.MethodGet, "https://localhost", nil)
+	require.NoError(t, err)
+	_, err = cc.RoundTrip(req)
+	var unusable *errConnUnusable
+	require.ErrorAs(t, err, &unusable)
 }
 
 func TestClient1xxHandling(t *testing.T) {

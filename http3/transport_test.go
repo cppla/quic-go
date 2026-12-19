@@ -10,7 +10,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -234,7 +237,7 @@ func TestTransportConnectionReuse(t *testing.T) {
 	require.Zero(t, dialCount)
 
 	// the first request establishes the connection...
-	cl.EXPECT().RoundTrip(req1).Return(&http.Response{Request: req1}, nil)
+	cl.EXPECT().roundTrip(req1).Return(&http.Response{Request: req1}, nil)
 	rsp, err := tr.RoundTrip(req1)
 	require.NoError(t, err)
 	require.Same(t, req1, rsp.Request)
@@ -242,7 +245,7 @@ func TestTransportConnectionReuse(t *testing.T) {
 
 	// ... which is then used for the second request
 	req2 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file2.html", nil)
-	cl.EXPECT().RoundTrip(req2).Return(&http.Response{Request: req2}, nil)
+	cl.EXPECT().roundTrip(req2).Return(&http.Response{Request: req2}, nil)
 	rsp, err = tr.RoundTrip(req2)
 	require.NoError(t, err)
 	require.Same(t, req2, rsp.Request)
@@ -288,11 +291,15 @@ func TestTransportConnectionRedial(t *testing.T) {
 		)
 	})
 
+	rejected := maybeReplaceError(&quic.StreamError{
+		Remote:    true,
+		ErrorCode: quic.StreamErrorCode(ErrCodeRequestRejected),
+	})
 	t.Run("retryable request after H3_REQUEST_REJECTED", func(t *testing.T) {
 		require.NoError(t,
 			testTransportConnectionRedial(t,
 				retryableReq,
-				&Error{ErrorCode: ErrCodeRequestRejected},
+				rejected,
 				"foobaz",
 				true,
 			),
@@ -305,7 +312,7 @@ func TestTransportConnectionRedial(t *testing.T) {
 			return nil, assert.AnError
 		}
 		require.ErrorIs(t,
-			testTransportConnectionRedial(t, req, &Error{ErrorCode: ErrCodeRequestRejected}, "", false),
+			testTransportConnectionRedial(t, req, rejected, "", false),
 			assert.AnError,
 		)
 	})
@@ -325,9 +332,9 @@ func testTransportConnectionRedial(t *testing.T, req *http.Request, roundtripErr
 	}
 
 	var body string
-	cl.EXPECT().RoundTrip(req).Return(nil, roundtripErr)
+	cl.EXPECT().roundTrip(req).Return(nil, roundtripErr)
 	if expectRedial {
-		cl.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+		cl.EXPECT().roundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
 			b, err := io.ReadAll(r.Body)
 			if err != nil {
 				panic(fmt.Sprintf("reading body failed: %v", err))
@@ -362,7 +369,7 @@ func TestTransportRequestContextCancellation(t *testing.T) {
 
 	// the first request succeeds
 	req1 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file1.html", nil)
-	cl.EXPECT().RoundTrip(req1).Return(&http.Response{Request: req1}, nil)
+	cl.EXPECT().roundTrip(req1).Return(&http.Response{Request: req1}, nil)
 	rsp, err := tr.RoundTrip(req1)
 	require.NoError(t, err)
 	require.Same(t, req1, rsp.Request)
@@ -372,7 +379,7 @@ func TestTransportRequestContextCancellation(t *testing.T) {
 	req2 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file2.html", nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	req2 = req2.WithContext(ctx)
-	cl.EXPECT().RoundTrip(req2).DoAndReturn(
+	cl.EXPECT().roundTrip(req2).DoAndReturn(
 		func(r *http.Request) (*http.Response, error) {
 			cancel()
 			return nil, context.Canceled
@@ -384,7 +391,7 @@ func TestTransportRequestContextCancellation(t *testing.T) {
 
 	// the next request reuses the QUIC connection
 	req3 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file2.html", nil)
-	cl.EXPECT().RoundTrip(req3).Return(&http.Response{Request: req3}, nil)
+	cl.EXPECT().roundTrip(req3).Return(&http.Response{Request: req3}, nil)
 	rsp, err = tr.RoundTrip(req3)
 	require.NoError(t, err)
 	require.Same(t, req3, rsp.Request)
@@ -413,7 +420,7 @@ func TestTransportConnetionRedialHandshakeError(t *testing.T) {
 	require.Equal(t, 1, dialCount)
 
 	req2 := httptest.NewRequest(http.MethodGet, "https://quic-go.net/file2.html", nil)
-	cl.EXPECT().RoundTrip(req2).Return(&http.Response{Request: req2}, nil)
+	cl.EXPECT().roundTrip(req2).Return(&http.Response{Request: req2}, nil)
 	rsp, err := tr.RoundTrip(req2)
 	require.NoError(t, err)
 	require.Same(t, req2, rsp.Request)
@@ -429,7 +436,7 @@ func TestTransportCloseEstablishedConnections(t *testing.T) {
 		},
 		newClientConn: func(*quic.Conn) clientConn {
 			cl := NewMockClientConn(mockCtrl)
-			cl.EXPECT().RoundTrip(gomock.Any()).Return(&http.Response{}, nil)
+			cl.EXPECT().roundTrip(gomock.Any()).Return(&http.Response{}, nil)
 			return cl
 		},
 	}
@@ -500,7 +507,8 @@ func TestTransportCloseIdleConnections(t *testing.T) {
 		},
 		newClientConn: func(*quic.Conn) clientConn {
 			cl := NewMockClientConn(mockCtrl)
-			cl.EXPECT().RoundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
+			cl.EXPECT().hasActiveStreams().Return(false)
+			cl.EXPECT().roundTrip(gomock.Any()).DoAndReturn(func(r *http.Request) (*http.Response, error) {
 				roundTripCalled <- struct{}{}
 				<-r.Context().Done()
 				return nil, nil
@@ -548,6 +556,386 @@ func TestTransportCloseIdleConnections(t *testing.T) {
 	}
 }
 
+func TestTransportCloseBeforeFirstRequest(t *testing.T) {
+	var tr Transport
+	require.NoError(t, tr.Close())
+	defer tr.Close()
+	req := httptest.NewRequest(http.MethodGet, "https://localhost/", nil)
+	_, err := tr.RoundTripOpt(req, RoundTripOpt{OnlyCachedConn: true})
+	require.ErrorIs(t, err, ErrTransportClosed)
+	require.Nil(t, tr.transport, "a request on a closed transport opened a UDP socket")
+}
+
+func TestTransportCloseIdlePreservesResponseBody(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodConnect} {
+		t.Run(method, func(t *testing.T) {
+			client, server := newConnPair(t)
+			sendBody := make(chan struct{})
+			release := sync.OnceFunc(func() { close(sendBody) })
+			s := &Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				select {
+				case <-sendBody:
+					_, _ = io.WriteString(w, "after headers")
+				case <-r.Context().Done():
+				}
+			})}
+			go s.ServeQUICConn(server)
+			defer s.Close()
+			defer release()
+			tr := &Transport{
+				Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
+					return client, nil
+				},
+			}
+			defer tr.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, method, "https://localhost/", nil)
+			require.NoError(t, err)
+			resp, err := tr.RoundTrip(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			tr.CloseIdleConnections()
+			require.NoError(t, client.Context().Err(), "closed a stream with a pending response body")
+			release()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "after headers", string(body))
+			tr.CloseIdleConnections()
+			require.Error(t, client.Context().Err(), "failed to close the idle connection after EOF")
+		})
+	}
+}
+
+func TestTransportCanceledRequestDoesNotDial(t *testing.T) {
+	tr := &Transport{
+		Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
+			t.Error("started a dial for an already canceled request")
+			return nil, assert.AnError
+		},
+	}
+	defer tr.Close()
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(assert.AnError)
+	_, err := tr.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil))
+	require.ErrorIs(t, err, assert.AnError)
+}
+
+func TestTransportCancellationWithTwoWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		tr := &Transport{
+			Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+				close(started)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-release:
+					return nil, assert.AnError
+				}
+			},
+		}
+		defer tr.Close()
+		request := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, err := tr.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil))
+				done <- err
+			}()
+			return done
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := request(ctx)
+		<-started
+		second := request(t.Context())
+		synctest.Wait() // Both requests are waiting for the same dial.
+		cancel()
+		require.ErrorIs(t, <-first, context.Canceled)
+		tr.CloseIdleConnections()
+		synctest.Wait()
+		select {
+		case err := <-second:
+			t.Fatalf("second request lost the shared dial: %v", err)
+		default:
+		}
+		close(release)
+		require.ErrorIs(t, <-second, assert.AnError)
+	})
+}
+
+func TestTransportCanceledWaiterReleasesSharedDial(t *testing.T) {
+	started := make(chan context.Context, 1)
+	release := make(chan struct{})
+	tr := &Transport{
+		Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+			started <- ctx
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, assert.AnError
+		},
+	}
+	defer tr.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil)
+	done := make(chan error, 1)
+	go func() {
+		_, err := tr.RoundTrip(req)
+		done <- err
+	}()
+	dialCtx := <-started
+	cancel()
+	err := <-done
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.ErrorIs(t, dialCtx.Err(), context.Canceled)
+	close(release)
+	tr.CloseIdleConnections()
+	require.Empty(t, tr.clients, "canceled waiter pinned an idle dial")
+}
+
+func TestTransportReuseDialAfterCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared bool
+	}{{"remaining waiter", true}, {"late success after last waiter left", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, _ := newConnPair(t)
+			cl := NewMockClientConn(gomock.NewController(t))
+			cl.EXPECT().roundTrip(gomock.Any()).Return(&http.Response{StatusCode: http.StatusOK}, nil).Times(2)
+			started := make(chan context.Context, 1)
+			release := make(chan struct{})
+			finish := sync.OnceFunc(func() { close(release) })
+			var dials atomic.Int32
+			tr := &Transport{
+				Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+					if dials.Add(1) != 1 {
+						return nil, assert.AnError
+					}
+					started <- ctx
+					<-release
+					return conn, nil
+				},
+				newClientConn: func(*quic.Conn) clientConn { return cl },
+			}
+			defer tr.Close()
+			defer finish()
+			req := httptest.NewRequest(http.MethodGet, "https://localhost/", nil)
+			request := func(ctx context.Context) <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					_, err := tr.RoundTrip(req.WithContext(ctx))
+					done <- err
+				}()
+				return done
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			first := request(ctx)
+			dialCtx := <-started
+			var second <-chan error
+			if tc.shared {
+				second = request(t.Context())
+				tr.mutex.Lock()
+				pending := tr.clients["localhost:443"]
+				tr.mutex.Unlock()
+				require.Eventually(t, func() bool { return pending.useCount.Load() == 2 }, scaleDuration(time.Second), time.Millisecond)
+			}
+			cancel()
+			require.ErrorIs(t, <-first, context.Canceled)
+			if tc.shared {
+				require.NoError(t, dialCtx.Err())
+			} else {
+				require.ErrorIs(t, dialCtx.Err(), context.Canceled)
+				second = request(t.Context())
+			}
+			finish()
+			require.NoError(t, <-second)
+			resp, err := tr.RoundTripOpt(req, RoundTripOpt{OnlyCachedConn: true})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, int32(1), dials.Load())
+			require.NoError(t, conn.Context().Err())
+		})
+	}
+}
+
+func TestTransportAbandonedDialFailureIsNotCached(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+		dials := 0
+		nextErr := errors.New("second dial")
+		tr := &Transport{
+			Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+				dials++
+				if dials > 1 {
+					return nil, nextErr
+				}
+				close(started)
+				select {
+				case <-release:
+					return nil, assert.AnError
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			},
+		}
+		defer tr.Close()
+		req := httptest.NewRequest(http.MethodGet, "https://localhost/", nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() {
+			_, err := tr.RoundTrip(req.WithContext(ctx))
+			done <- err
+		}()
+		<-started
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+		close(release)
+		synctest.Wait()
+		assert.Empty(t, tr.clients, "the failed dial has no remaining waiters")
+		_, err := tr.RoundTrip(req)
+		require.ErrorIs(t, err, nextErr)
+		require.Equal(t, 2, dials)
+	})
+}
+
+func TestTransportFailedRetryDropsUnusableConnection(t *testing.T) {
+	cl := NewMockClientConn(gomock.NewController(t))
+	first, _ := newConnPair(t)
+	second, _ := newConnPair(t)
+	dials := 0
+	tr := &Transport{
+		Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
+			dials++
+			if dials == 1 {
+				return first, nil
+			}
+			return second, nil
+		},
+		newClientConn: func(*quic.Conn) clientConn { return cl },
+	}
+	defer tr.Close()
+	cl.EXPECT().roundTrip(gomock.Any()).Return(nil, &errConnUnusable{e: assert.AnError}).Times(2)
+	req := httptest.NewRequest(http.MethodGet, "https://localhost/", nil)
+	_, err := tr.RoundTrip(req)
+	require.ErrorIs(t, err, assert.AnError)
+	require.Equal(t, 2, dials)
+	require.Empty(t, tr.clients, "neither attempt left a usable connection")
+	require.Error(t, first.Context().Err(), "first failed connection still open")
+	require.Error(t, second.Context().Err(), "failed retry still open")
+	_, err = tr.RoundTripOpt(req, RoundTripOpt{OnlyCachedConn: true})
+	require.ErrorIs(t, err, ErrNoCachedConn)
+}
+
+func TestTransportLateFailureKeepsNewConnection(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	old, _ := newConnPair(t)
+	current, _ := newConnPair(t)
+	first, replacement := NewMockClientConn(mockCtrl), NewMockClientConn(mockCtrl)
+	dials := 0
+	tr := &Transport{
+		Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
+			dials++
+			if dials == 1 {
+				return old, nil
+			}
+			return current, nil
+		},
+		newClientConn: func(c *quic.Conn) clientConn {
+			if c == old {
+				return first
+			}
+			return replacement
+		},
+	}
+	defer tr.Close()
+	request := func() *http.Request { return httptest.NewRequest(http.MethodGet, "https://localhost/", nil) }
+	// A sibling fails, removes the old client and redials while the first
+	// request is still outstanding on the old connection.
+	first.EXPECT().roundTrip(gomock.Any()).DoAndReturn(func(*http.Request) (*http.Response, error) {
+		_, err := tr.RoundTrip(request())
+		require.ErrorIs(t, err, assert.AnError)
+		require.NoError(t, old.Context().Err(), "sibling still using the old connection")
+		_, err = tr.RoundTrip(request())
+		require.NoError(t, err)
+		return nil, assert.AnError
+	})
+	first.EXPECT().roundTrip(gomock.Any()).Return(nil, assert.AnError)
+	replacement.EXPECT().roundTrip(gomock.Any()).Return(&http.Response{}, nil).Times(2)
+	_, err := tr.RoundTrip(request())
+	require.ErrorIs(t, err, assert.AnError)
+	require.Error(t, old.Context().Err())
+	require.NoError(t, current.Context().Err())
+	_, err = tr.RoundTripOpt(request(), RoundTripOpt{OnlyCachedConn: true})
+	require.NoError(t, err)
+	require.Equal(t, 2, dials)
+}
+
+func TestTransportDrainsEvictedConnection(t *testing.T) {
+	for _, action := range []string{"finish response", "close transport"} {
+		t.Run(action, func(t *testing.T) {
+			client, server := newConnPair(t)
+			sendBody := make(chan struct{})
+			release := sync.OnceFunc(func() { close(sendBody) })
+			s := &Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/fail" {
+					panic(http.ErrAbortHandler) // reset just this stream
+				}
+				w.(http.Flusher).Flush()
+				select {
+				case <-sendBody:
+					_, _ = io.WriteString(w, "still readable")
+				case <-r.Context().Done():
+				}
+			})}
+			go s.ServeQUICConn(server)
+			defer s.Close()
+			defer release()
+			tr := &Transport{
+				Dial: func(context.Context, string, *tls.Config, *quic.Config) (*quic.Conn, error) {
+					return client, nil
+				},
+			}
+			defer tr.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(5*time.Second))
+			defer cancel()
+			get := func(path string) *http.Request {
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost"+path, nil)
+				require.NoError(t, err)
+				return req
+			}
+			resp, err := tr.RoundTrip(get("/slow"))
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			_, err = tr.RoundTripOpt(get("/fail"), RoundTripOpt{OnlyCachedConn: true})
+			require.ErrorIs(t, err, &Error{Remote: true, ErrorCode: ErrCodeInternalError})
+			tr.CloseIdleConnections()
+			require.NoError(t, client.Context().Err(), "closed an active response")
+			if action == "close transport" {
+				require.NoError(t, tr.Close())
+			} else {
+				release()
+				data, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, "still readable", string(data))
+			}
+			select {
+			case <-client.Context().Done():
+			case <-time.After(scaleDuration(time.Second)):
+				t.Fatal("evicted connection still open")
+			}
+		})
+	}
+}
+
 func TestTransportClose(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	conn, _ := newConnPair(t)
@@ -557,7 +945,7 @@ func TestTransportClose(t *testing.T) {
 		},
 		newClientConn: func(*quic.Conn) clientConn {
 			cl := NewMockClientConn(mockCtrl)
-			cl.EXPECT().RoundTrip(gomock.Any()).Return(nil, nil)
+			cl.EXPECT().roundTrip(gomock.Any()).Return(nil, nil)
 			return cl
 		},
 	}
@@ -568,4 +956,85 @@ func TestTransportClose(t *testing.T) {
 	require.NoError(t, tr.Close())
 	_, err = tr.RoundTrip(req)
 	require.ErrorIs(t, err, ErrTransportClosed)
+}
+
+func TestTransportLastWaiterCancelsPendingDial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan context.Context, 1)
+		release := make(chan struct{})
+		dials := 0
+		tr := &Transport{
+			Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+				dials++
+				if dials > 1 {
+					return nil, assert.AnError
+				}
+				started <- ctx
+				<-release // Delay cleanup until a new request arrives.
+				return nil, context.Canceled
+			},
+		}
+		defer tr.Close()
+		request := func(ctx context.Context) <-chan error {
+			done := make(chan error, 1)
+			go func() {
+				_, err := tr.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil))
+				done <- err
+			}()
+			return done
+		}
+		a, cancelA := context.WithCancel(t.Context())
+		defer cancelA()
+		b, cancelB := context.WithCancel(t.Context())
+		defer cancelB()
+		first := request(a)
+		dialCtx := <-started
+		second := request(b)
+		synctest.Wait()
+		cancelA()
+		assert.ErrorIs(t, <-first, context.Canceled)
+		assert.NoError(t, dialCtx.Err())
+		cancelB()
+		assert.ErrorIs(t, <-second, context.Canceled)
+		synctest.Wait()
+		assert.ErrorIs(t, dialCtx.Err(), context.Canceled, "the last waiter left a dial running")
+		third := request(t.Context())
+		synctest.Wait()
+		close(release)
+		assert.ErrorIs(t, <-third, assert.AnError, "a later caller inherited an abandoned dial's failure")
+		assert.Equal(t, 2, dials)
+	})
+}
+
+func TestTransportCancelDuringDialCleanup(t *testing.T) {
+	started, closing, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	tr := &Transport{
+		Dial: func(ctx context.Context, _ string, _ *tls.Config, _ *quic.Config) (*quic.Conn, error) {
+			close(started)
+			<-ctx.Done()
+			close(closing)
+			<-release
+			return nil, ctx.Err()
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := tr.RoundTrip(httptest.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil))
+		done <- err
+	}()
+	<-started
+	closed := make(chan error, 1)
+	go func() { closed <- tr.Close() }()
+	<-closing
+	cancel()
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Error("a canceled request had to wait for transport shutdown")
+	}
+	close(release)
+	require.NoError(t, <-closed)
 }

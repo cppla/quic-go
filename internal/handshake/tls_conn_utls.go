@@ -7,8 +7,6 @@ import (
 	"fmt"
 
 	utls "github.com/refraction-networking/utls"
-
-	"github.com/apernet/quic-go/quicvarint"
 )
 
 // utlsQUICConn adapts uTLS's UQUICConn to the tlsQUICConn interface, translating
@@ -17,10 +15,6 @@ import (
 type utlsQUICConn struct {
 	conn              utlsQUICClientConn
 	resumptionEnabled bool
-	// spec is retained because the transport parameters have to be written into
-	// the ClientHello extension rather than handed to uTLS directly; see
-	// SetTransportParameters.
-	spec *utls.ClientHelloSpec
 }
 
 // Keep the native event source separate so error and shutdown paths can be
@@ -68,7 +62,7 @@ func newUTLSQUICClient(tlsConf *tls.Config, cache utls.ClientSessionCache) (*utl
 	if err := conn.ApplyPreset(spec); err != nil {
 		return nil, fmt.Errorf("applying Chrome ClientHello spec: %w", err)
 	}
-	return &utlsQUICConn{conn: conn, spec: spec, resumptionEnabled: resume}, nil
+	return &utlsQUICConn{conn: conn, resumptionEnabled: resume}, nil
 }
 
 // utlsConfigFromStd converts a crypto/tls client config into the uTLS
@@ -152,56 +146,10 @@ func (c *utlsQUICConn) HandleData(level tls.QUICEncryptionLevel, data []byte) er
 	return stdUTLSError(c.conn.HandleData(utlsEncryptionLevel(level), data))
 }
 
-// SetTransportParameters installs quic-go's marshalled transport parameters into
-// the ClientHello.
-//
-// uTLS's own SetTransportParameters does not reach the ClientHello when a preset
-// is in use, so the bytes must be written into the spec's
-// quic_transport_parameters extension. uTLS models that extension as (id, value)
-// pairs and marshals it itself, so the blob is split back into pairs here.
-// Splitting rather than re-deriving preserves our per-connection ordering.
+// The maintained uTLS setter owns the bytes and updates the active clone of
+// the QUIC extension. The original preset is no longer part of the handshake.
 func (c *utlsQUICConn) SetTransportParameters(params []byte) {
-	// Still call through so uTLS's internal copy stays consistent.
 	c.conn.SetTransportParameters(params)
-
-	tps, err := splitTransportParameters(params)
-	if err != nil {
-		// Our own marshaller produced these, so this is unreachable short of a bug.
-		panic(fmt.Sprintf("handshake BUG: cannot split marshalled transport parameters: %s", err))
-	}
-	for _, ext := range c.spec.Extensions {
-		if qtp, ok := ext.(*utls.QUICTransportParametersExtension); ok {
-			qtp.TransportParameters = tps
-			return
-		}
-	}
-	panic("handshake BUG: Chrome ClientHello spec has no quic_transport_parameters extension")
-}
-
-// splitTransportParameters parses a marshalled transport parameter blob back into
-// individual (id, value) pairs, preserving order.
-func splitTransportParameters(b []byte) (utls.TransportParameters, error) {
-	var tps utls.TransportParameters
-	for len(b) > 0 {
-		id, n, err := quicvarint.Parse(b)
-		if err != nil {
-			return nil, err
-		}
-		b = b[n:]
-		l, n, err := quicvarint.Parse(b)
-		if err != nil {
-			return nil, err
-		}
-		b = b[n:]
-		if uint64(len(b)) < l {
-			return nil, fmt.Errorf("transport parameter 0x%x truncated: want %d bytes, have %d", id, l, len(b))
-		}
-		val := make([]byte, l)
-		copy(val, b[:l])
-		b = b[l:]
-		tps = append(tps, &utls.FakeQUICTransportParameter{Id: id, Val: val})
-	}
-	return tps, nil
 }
 
 func (c *utlsQUICConn) NextEvent() tls.QUICEvent {

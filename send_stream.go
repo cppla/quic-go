@@ -75,7 +75,7 @@ type SendStream struct {
 	priorityValue atomic.Uint64
 
 	writeChan chan struct{}
-	writeOnce chan struct{}
+	writeMu   sync.Mutex // serialize writes even while waiting for flow control
 	deadline  monotime.Time
 
 	flowController *streamFlowController
@@ -99,7 +99,6 @@ func newSendStream(
 		sender:                sender,
 		flowController:        flowController,
 		writeChan:             make(chan struct{}, 1),
-		writeOnce:             make(chan struct{}, 1), // cap: 1, to protect against concurrent use of Write
 		supportsResetStreamAt: supportsResetStreamAt,
 	}
 	s.priorityValue.Store(encodeStreamPriority(defaultUrgency, true, 0))
@@ -133,8 +132,8 @@ func (s *SendStream) WriteWithLimit(p []byte, limiter func(maxBytes int) int) (i
 	// Concurrent use of Write is not permitted (and doesn't make any sense),
 	// but sometimes people do it anyway.
 	// Make sure that we only execute one call at any given time to avoid hard to debug failures.
-	s.writeOnce <- struct{}{}
-	defer func() { <-s.writeOnce }()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
 	isNewlyCompleted, n, err := s.write(p, limiter)
 	if isNewlyCompleted {
@@ -147,12 +146,10 @@ func (s *SendStream) WriteWithLimit(p []byte, limiter func(maxBytes int) int) (i
 // It doesn't block for flow control credit and doesn't respect the write deadline.
 // If the entire slice can't be queued immediately, it queues nothing and returns [ErrWouldBlock].
 func (s *SendStream) TryWriteAll(p []byte) error {
-	select {
-	case s.writeOnce <- struct{}{}:
-		defer func() { <-s.writeOnce }()
-	default:
+	if !s.writeMu.TryLock() {
 		return ErrWouldBlock
 	}
+	defer s.writeMu.Unlock()
 
 	isNewlyCompleted, hasData, err := s.tryWriteAll(p)
 	if isNewlyCompleted {
@@ -173,11 +170,11 @@ func (s *SendStream) tryWriteAll(p []byte) (bool /* is newly completed */, bool 
 		s.cancellationFlagged = true
 		return s.isNewlyCompleted(), false, s.resetErr
 	}
-	if s.shutdownErr != nil {
-		return false, false, s.shutdownErr
-	}
 	if s.finishedWriting {
 		return false, false, fmt.Errorf("write on closed stream %d", s.streamID)
+	}
+	if s.shutdownErr != nil {
+		return false, false, s.shutdownErr
 	}
 	if len(p) == 0 {
 		return false, false, nil
@@ -192,31 +189,35 @@ func (s *SendStream) tryWriteAll(p []byte) (bool /* is newly completed */, bool 
 	}
 
 	if s.nextFrame == nil {
-		s.nextFrame = wire.GetStreamFrame()
-		s.nextFrame.Offset = s.writeOffset
-		s.nextFrame.StreamID = s.streamID
-		s.nextFrame.DataLenPresent = true
-		s.nextFrame.Data = s.nextFrame.Data[:0]
-	}
-	l := len(s.nextFrame.Data)
-	if l+len(p) > cap(s.nextFrame.Data) {
-		// Pooled STREAM frames must keep their packet-sized buffer.
-		// Use a non-pooled frame when the queued data grows beyond that.
-		nextFrame := &wire.StreamFrame{
-			StreamID:       s.streamID,
-			Offset:         s.nextFrame.Offset,
-			DataLenPresent: true,
-			Data:           make([]byte, l+len(p)),
-		}
-		copy(nextFrame.Data, s.nextFrame.Data)
-		s.nextFrame.PutBack()
-		s.nextFrame = nextFrame
+		s.nextFrame = s.newStreamFrame(s.writeOffset, len(p))
+		copy(s.nextFrame.Data, p)
+	} else if len(p) <= cap(s.nextFrame.Data)-len(s.nextFrame.Data) {
+		s.nextFrame.Data = append(s.nextFrame.Data, p...)
 	} else {
-		s.nextFrame.Data = s.nextFrame.Data[:l+len(p)]
+		old := s.nextFrame
+		s.nextFrame = s.newStreamFrame(old.Offset, len(old.Data)+len(p))
+		n := copy(s.nextFrame.Data, old.Data)
+		copy(s.nextFrame.Data[n:], p)
+		old.PutBack()
 	}
-	copy(s.nextFrame.Data[l:], p)
 	s.nextFrameReserved = true
 	return false, true, nil
+}
+
+// Only non-pooled frames may hold more than a packet of queued data.
+func (s *SendStream) newStreamFrame(offset protocol.ByteCount, size int) *wire.StreamFrame {
+	var f *wire.StreamFrame
+	if size > protocol.MaxPacketBufferSize {
+		f = &wire.StreamFrame{Data: make([]byte, size)}
+	} else {
+		f = wire.GetStreamFrame()
+		f.Data = f.Data[:size]
+	}
+	f.StreamID = s.streamID
+	f.Offset = offset
+	f.DataLenPresent = true
+	f.Fin = false
+	return f
 }
 
 func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly completed */, int, error) {
@@ -233,11 +234,11 @@ func (s *SendStream) write(p []byte, limiter func(int) int) (bool /* is newly co
 		s.cancellationFlagged = true
 		return s.isNewlyCompleted(), 0, s.resetErr
 	}
-	if s.shutdownErr != nil {
-		return false, 0, s.shutdownErr
-	}
 	if s.finishedWriting {
 		return false, 0, fmt.Errorf("write on closed stream %d", s.streamID)
+	}
+	if s.shutdownErr != nil {
+		return false, 0, s.shutdownErr
 	}
 	if !s.deadline.IsZero() && !monotime.Now().Before(s.deadline) {
 		return false, 0, errDeadline
@@ -378,11 +379,9 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 	if s.shutdownErr != nil {
 		return nil, nil, false
 	}
-	if s.resetErr != nil {
-		reliableOffset := s.reliableOffset()
-		if reliableOffset == 0 || s.writeOffset >= reliableOffset {
-			return nil, nil, false
-		}
+	reliableOffset := s.reliableOffset()
+	if s.resetErr != nil && (reliableOffset == 0 || s.writeOffset >= reliableOffset) {
+		return nil, nil, false
 	}
 
 	if s.writeLimited {
@@ -390,7 +389,7 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 	}
 
 	if len(s.dataForWriting) == 0 && s.nextFrame == nil {
-		if s.finishedWriting && !s.finSent {
+		if s.finishedWriting && !s.finSent && s.resetErr == nil {
 			s.finSent = true
 			return &wire.StreamFrame{
 				StreamID:       s.streamID,
@@ -402,33 +401,30 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 		return nil, nil, false
 	}
 
-	// if the stream is canceled, only data up to the reliable size needs to be sent
-	reliableOffset := s.reliableOffset()
-	limitedWrite := s.writeLimiter != nil && s.nextFrame == nil
 	var maxDataLen protocol.ByteCount
-	if s.nextFrameReserved {
-		maxDataLen = s.nextFrame.DataLen()
-	} else {
-		maxDataLen = s.flowController.SendWindowSize()
-	}
-	if s.resetErr != nil && reliableOffset > 0 {
-		maxDataLen = min(maxDataLen, reliableOffset-s.writeOffset)
-	}
+	var limiter func(int) int
 	if s.nextFrame != nil {
-		maxDataLen = min(maxDataLen, s.nextFrame.MaxDataLen(maxBytes, v), s.nextFrame.DataLen())
+		// Buffered bytes belong to an earlier Write and bypass the current limiter.
+		maxDataLen = min(s.nextFrame.MaxDataLen(maxBytes, v), s.nextFrame.DataLen())
 	} else {
 		f := wire.StreamFrame{
 			StreamID:       s.streamID,
 			Offset:         s.writeOffset,
 			DataLenPresent: true,
 		}
-		maxDataLen = min(maxDataLen, f.MaxDataLen(maxBytes, v), protocol.ByteCount(len(s.dataForWriting)))
+		maxDataLen = min(f.MaxDataLen(maxBytes, v), protocol.ByteCount(len(s.dataForWriting)))
+		limiter = s.writeLimiter
+	}
+	if s.resetErr != nil {
+		maxDataLen = min(maxDataLen, reliableOffset-s.writeOffset)
 	}
 	if maxDataLen == 0 {
 		return nil, nil, true
 	}
-	if limitedWrite {
-		added, limited := s.flowController.AddBytesSentWithLimiter(maxDataLen, s.writeLimiter)
+	if !s.nextFrameReserved {
+		// Check and consume the available prefix under one connection lock.
+		// Another stream may reserve credit concurrently via TryWriteAll.
+		added, limited := s.flowController.AddBytesSentWithLimiter(maxDataLen, limiter)
 		if limited {
 			s.writeLimited = true
 			s.signalWrite()
@@ -437,8 +433,6 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 		if maxDataLen == 0 {
 			return nil, nil, !limited
 		}
-	} else if !s.nextFrameReserved && !s.flowController.TryAddBytesSent(maxDataLen) {
-		return nil, nil, true
 	}
 	f, hasMoreData := s.popNewStreamFrame(maxDataLen)
 	if f.DataLen() > 0 {
@@ -458,7 +452,7 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 			blocked = &wire.StreamDataBlockedFrame{StreamID: s.streamID, MaximumStreamData: offset}
 		}
 	}
-	f.Fin = s.finishedWriting && s.dataForWriting == nil && s.nextFrame == nil && !s.finSent
+	f.Fin = s.finishedWriting && s.dataForWriting == nil && s.nextFrame == nil && !s.finSent && s.resetErr == nil
 	if f.Fin {
 		s.finSent = true
 	}
@@ -469,29 +463,32 @@ func (s *SendStream) popNewStreamFrameForPacket(maxBytes protocol.ByteCount, v p
 // hasMoreData says if there's more data to send, *not* taking into account the reliable size
 func (s *SendStream) popNewStreamFrame(maxDataLen protocol.ByteCount) (_ *wire.StreamFrame, hasMoreData bool) {
 	if s.nextFrame != nil {
-		nextFrame := s.nextFrame
-		nextFrameReserved := s.nextFrameReserved
-		s.nextFrame = nil
-		s.nextFrameReserved = false
-		if nextFrame.DataLen() > maxDataLen {
-			if nextFrame.DataLen()-maxDataLen > protocol.MaxPacketBufferSize {
-				s.nextFrame = &wire.StreamFrame{
-					Data: make([]byte, nextFrame.DataLen()-maxDataLen),
-				}
-			} else {
-				s.nextFrame = wire.GetStreamFrame()
-				s.nextFrame.Data = s.nextFrame.Data[:nextFrame.DataLen()-maxDataLen]
-			}
-			s.nextFrame.StreamID = s.streamID
-			s.nextFrame.Offset = s.writeOffset + maxDataLen
-			s.nextFrame.DataLenPresent = true
-			copy(s.nextFrame.Data, nextFrame.Data[maxDataLen:])
-			nextFrame.Data = nextFrame.Data[:maxDataLen]
-			s.nextFrameReserved = nextFrameReserved
-		} else {
+		f := s.nextFrame
+		if f.DataLen() <= maxDataLen {
+			s.nextFrame = nil
+			s.nextFrameReserved = false
 			s.signalWrite()
+			return f, s.dataForWriting != nil
 		}
-		return nextFrame, s.nextFrame != nil || s.dataForWriting != nil
+
+		tail := f.Data[maxDataLen:]
+		if f.DataLen() > protocol.MaxPacketBufferSize {
+			// Copy only the outgoing prefix so outstanding frames don't pin the large buffer.
+			f = s.newStreamFrame(s.writeOffset, int(maxDataLen))
+			copy(f.Data, s.nextFrame.Data)
+		} else {
+			f.Data = f.Data[:maxDataLen]
+		}
+		if len(tail) > protocol.MaxPacketBufferSize {
+			// Only a non-pooled frame can reach here. Keep its reservation and advance in place.
+			s.nextFrame.Data = tail
+			s.nextFrame.Offset += maxDataLen
+		} else {
+			// A pooled frame must keep its original buffer capacity, even on the last split.
+			s.nextFrame = s.newStreamFrame(s.writeOffset+maxDataLen, len(tail))
+			copy(s.nextFrame.Data, tail)
+		}
+		return f, true
 	}
 
 	f := wire.GetStreamFrame()
@@ -517,8 +514,12 @@ func (s *SendStream) popRetransmissionFrame(maxBytes protocol.ByteCount, v proto
 		f = newFrame
 		hasMore = true
 	} else {
+		s.retransmissionQueue[0] = nil
 		s.retransmissionQueue = s.retransmissionQueue[1:]
 		hasMore = len(s.retransmissionQueue) > 0
+		if !hasMore {
+			s.retransmissionQueue = nil
+		}
 	}
 	if f != nil {
 		s.numOutstandingFrames++
@@ -613,6 +614,9 @@ func (s *SendStream) SetReliableBoundary() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	if s.resetErr != nil {
+		return
+	}
 	if s.nextFrame != nil {
 		s.reliableSize = max(s.reliableSize, s.writeOffset+s.nextFrame.DataLen())
 	} else {
@@ -663,17 +667,15 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 	s.ctxCancel(s.resetErr)
 
 	reliableOffset := s.reliableOffset()
-	finalSize := max(s.writeOffset, reliableOffset)
-	if s.nextFrameReserved && s.nextFrame != nil {
-		finalSize = max(finalSize, s.nextFrame.Offset+s.nextFrame.DataLen())
-	}
 	if reliableOffset == 0 {
+		s.reliableSize = 0
 		s.numOutstandingFrames = 0
 		s.returnFramesToPool()
 	}
 	s.queuedResetStreamFrame = &wire.ResetStreamFrame{
-		StreamID:  s.streamID,
-		FinalSize: finalSize,
+		StreamID: s.streamID,
+		// bytesSent includes any TryWriteAll reservation, even for a discarded suffix.
+		FinalSize: max(s.flowController.bytesSent, reliableOffset),
 		ErrorCode: errorCode,
 		// if the peer doesn't support the extension, the reliable offset will always be 0
 		ReliableSize: reliableOffset,
@@ -685,7 +687,15 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 				s.nextFrame = nil
 				s.nextFrameReserved = false
 			} else if s.nextFrame.Offset+s.nextFrame.DataLen() > reliableOffset {
-				s.nextFrame.Data = s.nextFrame.Data[:reliableOffset-s.nextFrame.Offset]
+				f := s.nextFrame
+				n := reliableOffset - f.Offset
+				if f.DataLen() > protocol.MaxPacketBufferSize && n <= protocol.MaxPacketBufferSize {
+					// Don't let a short reliable prefix pin a large TryWriteAll buffer until ACK.
+					s.nextFrame = s.newStreamFrame(f.Offset, int(n))
+					copy(s.nextFrame.Data, f.Data[:n])
+				} else {
+					f.Data = f.Data[:n]
+				}
 			}
 		}
 		if len(s.retransmissionQueue) > 0 {
@@ -699,16 +709,21 @@ func (s *SendStream) CancelWrite(errorCode StreamErrorCode) {
 					retransmissionQueue = append(retransmissionQueue, f)
 				} else {
 					f.Data = f.Data[:reliableOffset-f.Offset]
+					f.Fin = false
 					retransmissionQueue = append(retransmissionQueue, f)
 				}
 			}
 			s.retransmissionQueue = retransmissionQueue
 		}
 	}
+	// A larger final size needs MAX_STREAM_DATA before it can be advertised.
+	queueReset := s.queuedResetStreamFrame.FinalSize <= s.flowController.sendWindow
 	s.mutex.Unlock()
 
 	s.signalWrite()
-	s.sender.onHasStreamControlFrame(s.streamID, s)
+	if queueReset {
+		s.sender.onHasStreamControlFrame(s.streamID, s)
+	}
 }
 
 func (s *SendStream) enableResetStreamAt() {
@@ -719,13 +734,19 @@ func (s *SendStream) enableResetStreamAt() {
 
 func (s *SendStream) updateSendWindow(limit protocol.ByteCount) {
 	s.mutex.Lock()
+	oldLimit := s.flowController.sendWindow
 	updated := s.flowController.UpdateSendWindow(limit)
 	if !updated { // duplicate or reordered MAX_STREAM_DATA frame
 		s.mutex.Unlock()
 		return
 	}
 	hasStreamData := s.dataForWriting != nil || s.nextFrame != nil
+	reset := s.queuedResetStreamFrame
+	queueReset := reset != nil && oldLimit < reset.FinalSize && limit >= reset.FinalSize
 	s.mutex.Unlock()
+	if queueReset {
+		s.sender.onHasStreamControlFrame(s.streamID, s)
+	}
 	if hasStreamData {
 		s.sender.onHasStreamData(s.streamID, s)
 	}
@@ -747,18 +768,16 @@ func (s *SendStream) handleStopSendingFrame(f *wire.StopSendingFrame) {
 	// if the peer stopped reading from the stream, there's no need to transmit any data reliably
 	s.reliableSize = 0
 	s.numOutstandingFrames = 0
-	finalSize := s.writeOffset
-	if s.nextFrameReserved && s.nextFrame != nil {
-		finalSize = max(finalSize, s.nextFrame.Offset+s.nextFrame.DataLen())
-	}
 	s.returnFramesToPool()
 	if s.resetErr == nil {
 		s.resetErr = &StreamError{StreamID: s.streamID, ErrorCode: f.ErrorCode, Remote: true}
 		s.ctxCancel(s.resetErr)
 	}
 	s.queuedResetStreamFrame = &wire.ResetStreamFrame{
-		StreamID:  s.streamID,
-		FinalSize: finalSize,
+		StreamID: s.streamID,
+		// Any previously advertised final size is already charged. A pending
+		// RESET_STREAM_AT may still have an uncharged tail we can discard.
+		FinalSize: s.flowController.bytesSent,
 		ErrorCode: s.resetErr.ErrorCode,
 	}
 	s.mutex.Unlock()
@@ -771,8 +790,17 @@ func (s *SendStream) getControlFrame(monotime.Time) (_ ackhandler.Frame, ok, has
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	if s.queuedResetStreamFrame == nil {
+	if s.queuedResetStreamFrame == nil || s.queuedResetStreamFrame.FinalSize > s.flowController.sendWindow {
 		return ackhandler.Frame{}, false, false
+	}
+	// A buffered Write can extend past the current connection credit. Charge
+	// only the unsent reliable tail before exposing the final size to the peer.
+	// While waiting for MAX_DATA, STREAM frames can still advance the prefix.
+	if remaining := s.queuedResetStreamFrame.FinalSize - s.flowController.bytesSent; remaining > 0 {
+		if !s.flowController.TryAddBytesSent(remaining) {
+			return ackhandler.Frame{}, false, true
+		}
+		s.nextFrameReserved = true
 	}
 	s.numOutstandingFrames++
 	f := ackhandler.Frame{
@@ -848,8 +876,12 @@ func (s *SendStream) SetWriteDeadline(t time.Time) error {
 func (s *SendStream) closeForShutdown(err error) {
 	s.mutex.Lock()
 	s.completed = true
-	if s.shutdownErr == nil && !s.finishedWriting {
+	if s.shutdownErr == nil {
+		// Close may still have buffered data waiting to be sent or retransmitted.
+		// Frames in flight are owned by the packet handler until ACK or loss.
 		s.shutdownErr = err
+		s.numOutstandingFrames = 0
+		s.queuedResetStreamFrame = nil
 		s.returnFramesToPool()
 	}
 	s.mutex.Unlock()
@@ -878,7 +910,7 @@ func (s *sendStreamAckHandler) OnAcked(f wire.Frame) {
 	sf.PutBack()
 
 	s.mutex.Lock()
-	if s.resetErr != nil && (*SendStream)(s).reliableOffset() == 0 {
+	if s.shutdownErr != nil || (s.resetErr != nil && (*SendStream)(s).reliableOffset() == 0) {
 		s.mutex.Unlock()
 		return
 	}
@@ -899,7 +931,7 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 	s.mutex.Lock()
 	// If the reliable size was 0 when the stream was cancelled,
 	// the number of outstanding frames was immediately set to 0, and the retransmission queue was dropped.
-	if s.resetErr != nil && (*SendStream)(s).reliableOffset() == 0 {
+	if s.shutdownErr != nil || (s.resetErr != nil && (*SendStream)(s).reliableOffset() == 0) {
 		// Return the frame to pool since it won't be retransmitted
 		sf.PutBack()
 		s.mutex.Unlock()
@@ -927,6 +959,7 @@ func (s *sendStreamAckHandler) OnLost(f wire.Frame) {
 		// truncate the frame to the reliable size.
 		if sf.Offset+sf.DataLen() > (*SendStream)(s).reliableOffset() {
 			sf.Data = sf.Data[:(*SendStream)(s).reliableOffset()-sf.Offset]
+			sf.Fin = false
 		}
 	}
 
@@ -950,7 +983,7 @@ func (s *sendStreamResetStreamHandler) OnAcked(f wire.Frame) {
 	// If the peer sent a STOP_SENDING after we sent a RESET_STREAM_AT frame,
 	// we sent 1. reduced the reliable size to 0 and 2. sent a RESET_STREAM frame.
 	// In this case, we don't care about the acknowledgment of this frame.
-	if rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
+	if s.shutdownErr != nil || rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
 		s.mutex.Unlock()
 		return
 	}
@@ -972,7 +1005,7 @@ func (s *sendStreamResetStreamHandler) OnLost(f wire.Frame) {
 	// If the peer sent a STOP_SENDING after we sent a RESET_STREAM_AT frame,
 	// we sent 1. reduced the reliable size to 0 and 2. sent a RESET_STREAM frame.
 	// In this case, the loss of the RESET_STREAM_AT frame can be ignored.
-	if rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
+	if s.shutdownErr != nil || rsf.ReliableSize != (*SendStream)(s).reliableOffset() {
 		s.mutex.Unlock()
 		return
 	}

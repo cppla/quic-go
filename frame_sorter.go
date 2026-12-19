@@ -54,6 +54,17 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 
 	start := offset
 	end := offset + protocol.ByteCount(len(data))
+	// With an in-order stream the only gap is the unreceived suffix.
+	// Advancing its start in place preserves ordering and avoids rebuilding
+	// a tree node and collecting matches for every frame.
+	if s.gapTree.Len() == 1 {
+		gap := s.gapTree.Head()
+		if start == gap.Start && end < gap.End {
+			s.gapTree.ReplaceOnly(utils.ByteInterval{Start: end, End: gap.End})
+			s.queue[start] = frameSorterEntry{Data: data, DoneCb: doneCb}
+			return nil
+		}
+	}
 	covInterval := utils.ByteInterval{Start: start, End: end}
 
 	gaps := s.gapTree.Match(covInterval)

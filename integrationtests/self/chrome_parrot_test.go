@@ -26,7 +26,7 @@ import (
 // such a server has nothing to sign with and aborts. That is faithful behavior
 // rather than a defect, but it is a deployment constraint;
 // TestChromeParrotRejectsEd25519Server pins it down.
-func chromeCompatibleTLSConfigs(t *testing.T) (server, client *tls.Config) {
+func chromeCompatibleTLSConfigs(t testing.TB) (server, client *tls.Config) {
 	t.Helper()
 
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

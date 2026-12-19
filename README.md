@@ -1,19 +1,148 @@
-<div align="center" style="margin-bottom: 15px;">
-  <img src="./assets/quic-go-logo.png" width="700" height="auto">
-</div>
+# cppla/quic-go
 
-# A QUIC implementation in pure Go
+[cppla](https://github.com/cppla) independently maintains this Go implementation
+of QUIC and HTTP/3 on `main`. It supports [cppla/utls](https://github.com/cppla/utls),
+shared HTTP/3 connections, and flow control for long-lived streams.
 
-> This is the AutoCAR-maintained compatibility fork. See [FORK.md](FORK.md)
-> for the exact upstream baseline, minimal patch queue, module identity,
-> supported toolchain and validation boundaries. Upstream documentation below
-> is retained; it is not a statement that this fork is an official release.
+## Using this library
 
+Build with Go 1.27.4 or later. Keep imports under `github.com/apernet/quic-go`
+and `github.com/refraction-networking/utls`. Go applies the main module's
+replacement directives, so include both replacements in your application's
+`go.mod` and commit the resulting `go.sum`.
 
-[![Documentation](https://img.shields.io/badge/docs-quic--go.net-red?style=flat)](https://quic-go.net/docs/)
-[![PkgGoDev](https://pkg.go.dev/badge/github.com/apernet/quic-go)](https://pkg.go.dev/github.com/apernet/quic-go)
-[![Code Coverage](https://img.shields.io/codecov/c/github/quic-go/quic-go/master.svg?style=flat-square)](https://codecov.io/gh/quic-go/quic-go/)
-[![Fuzzing Status](https://oss-fuzz-build-logs.storage.googleapis.com/badges/quic-go.svg)](https://issues.oss-fuzz.com/issues?q=quic-go)
+| Module | Replacement |
+| --- | --- |
+| `github.com/apernet/quic-go` | `github.com/cppla/quic-go` at a published commit's Go pseudo-version |
+| `github.com/refraction-networking/utls` | `github.com/cppla/utls` at the version in this revision's [go.mod](go.mod) |
+
+When multiple requests share a dial, canceling one leaves the others running.
+A retired HTTP/3 connection can finish active requests and uploads. Applications
+can opt into a single connection window increase with
+`Config.ReserveConnectionWindowIncrease()` before dialing or listening.
+
+## Source history and implementation notes
+
+This project retains the history and MIT license of its starting point,
+`HyNetworks/quic-go@a10df75c260cee8161f3261d63a37bd125a6bb2a` on
+`v0.63.0-mod-rename`, published as
+`github.com/apernet/quic-go v0.63.1-0.20261004180939-a10df75c260c`.
+That history includes [quic-go v0.63.0](https://github.com/quic-go/quic-go/tree/v0.63.0).
+
+<details>
+<summary>Transport changes, HTTP/3 behavior and TLS session handling</summary>
+
+- Cap the server's automatic starting packet size at the client's first
+  Initial datagram length. This lets the handshake finish on smaller paths
+  before MTU discovery begins. Explicit sizes and fixed profiles take
+  precedence, including configs selected by GetConfigForClient.
+- Let the maintained uTLS transport-parameter setter update the active
+  ClientHello directly. The root, FIPS and vendor modules use the same
+  `cppla/utls` revision. Handshake tests read the emitted bytes, including
+  empty parameters, repeated setters and non-minimal varint encodings.
+- HTTP/3 owns shared dials. Canceling a request preserves a dial while other
+  waiters remain. The last waiter cancels pending setup. A later request can
+  reuse a successful late connection. Failed dials evict themselves, late
+  failures only evict their own client, and idle cleanup preserves active
+  response streams. A retired connection drains the remaining uploads and
+  response bodies before closing. The final acknowledgment wait is bounded
+  by the configured idle timeout. Explicit Transport.Close interrupts it.
+- Canceling a blocked upload closes its body. Requests waiting for SETTINGS
+  also observe cancellation. Each retry owns its own body. A partially
+  written DATA frame aborts the send side, preserving frame boundaries.
+- Split queued TryWriteAll data by copying the prefix for each packet.
+  Pending reliable resets respect stream and connection credit. A blocked
+  scheduler head yields to streams with already reserved data or a FIN.
+  Abandoning a reliable receive prefix returns its unread credit and wakes
+  the connection when a window update is due.
+- A successful empty UDP batch is retried up to the no-progress limit.
+  A zero-length UDP datagram still counts as a received message.
+- Serialize complete HTTP/3 DATA frames across concurrent writers. A
+  competing TryWriteAll returns ErrWouldBlock without queueing any bytes.
+- Read HTTP/3 frame headers in exact-width chunks. Streaming bodies start
+  with 8 KiB buffers and switch to 32 KiB after 128 KiB. Known large bodies
+  start at 32 KiB. Both buffers are cleared before reuse.
+- Advance a single in-order receive gap in place. Serialize simultaneous
+  stream operations without allocating a channel per direction for this
+  purpose. A UDP batch retry refills from the socket after a temporary error.
+  Retain custom socket methods and Linux batch reads.
+- Return pending connection credit at the receive limit even if the
+  usual update threshold is not met. When the available credit falls to
+  a quarter of the window or less, a batch of at least 64 KiB can be
+  returned early if it would at least double the remaining credit.
+- Call `Config.ReserveConnectionWindowIncrease()` before dialing or
+  listening to hold the difference between the initial and maximum
+  connection windows for one growth attempt. This opts out of normal
+  connection window auto-tuning. The attempt requires full exhaustion
+  with no read credit to return and honors `AllowConnectionWindowIncrease`.
+  The peer's DATA_BLOCKED signal alone cannot trigger it.
+- Add opt-in `Config.ChromeParrotSessionCache`, a caller-owned uTLS-native
+  session cache. A nil cache or `TLSConfig.SessionTicketsDisabled` retains
+  full handshakes. No standard-library session state is converted or shared.
+- Handle native session-store/resume events inside the TLS adapter, retain
+  the opaque native state, clear its early-data permission before advancing
+  the handshake, and propagate failures through QUIC error events.
+- Add a real PSK extension at the end of the custom ClientHello only when a
+  valid session is available. The empty-cache cold profile is preserved.
+- Reject unexpected early secrets/data and unsupported real-ECH plus custom
+  resumption. Translate native TLS alerts without losing the original error.
+- Preserve the CRYPTO stream offset after the first ClientHello sends its tail
+  before its middle, so a HelloRetryRequest's second ClientHello cannot overlap
+  old bytes. Keep the in-flight tail immutable when a later flight is queued.
+  This repairs stream bookkeeping without changing the cold packet layout.
+- Keep upstream certificate verification and callback restrictions. Do not
+  weaken trust roots, hostname verification or TLS version requirements.
+- Synchronize active send-connection replacement during client path migration
+  with exported address accessors, remote-address updates and ConnectionState.
+  This repairs unsafe publication of the new path without caching stale
+  addresses, disabling migration or changing handshake profiles. Regression
+  tests cover gated publication and concurrent metadata access on real paths.
+- Backport the upstream send-queue wake-up and blocked-write reset fixes
+  ([#6223](https://github.com/quic-go/quic-go/pull/6223),
+  [#6157](https://github.com/quic-go/quic-go/pull/6157)), and ignore
+  Content-Length for tunnel framing on successful HTTP/3 CONNECT
+  ([#6238](https://github.com/quic-go/quic-go/pull/6238)).
+- Count lost packets and bytes in the ACK handler, independently of the
+  congestion controller. ECN congestion marks are excluded
+  ([#6169](https://github.com/quic-go/quic-go/pull/6169)). Reordered ACKs
+  and ACKs covering only previously lost packets can correct both totals
+  while the loss is still in the bounded application-data history
+  ([#5895](https://github.com/quic-go/quic-go/pull/5895),
+  [#5900](https://github.com/quic-go/quic-go/pull/5900)).
+
+The native cache is opt-in. The standard
+`tls.Config.ClientSessionCache` is not translated. Callers should allocate a
+bounded cache per configured client/security context and never reuse one across
+different verification policies. Concurrent use requires a concurrency-safe
+cache, such as `utls.NewLRUClientSessionCache`. A cloned QUIC config shares its
+cache intentionally. Servers and non-Chrome connections ignore this field.
+Applications must still authenticate a new physical connection. TLS resumption
+does not authorize replaying application credentials or using QUIC 0-RTT.
+
+The existing dynamic `GetClientCertificate` adapter converts public request
+fields but cannot preserve the standard library's unexported callback context.
+It is not a promise of full standard-library callback equivalence. Applications
+that need that callback context should use the non-Chrome TLS path.
+
+Session resumption changes the warm handshake. Applications with fixed
+profiles should version this choice explicitly. The tests verify protocol
+behavior and make no claims about matching a particular browser.
+
+</details>
+
+## Testing and maintenance
+
+Run `go mod verify`, `go mod tidy -diff`, `go build ./...`, and the unit and
+race suites. Check both QUIC versions in `integrationtests/self` and the
+separate modules in `integrationtests/fips` and `integrationtests/gomodvendor`.
+Check handshake, cancellation, shutdown and flow control in consumers too.
+
+Review changes against the original quic-go and uTLS source revisions.
+Advisories can be filed under the original module paths. The root and
+integration modules select klauspost/compress v1.20.2 for GO-2026-6865.
+The minimum Go version includes fixes for GO-2026-6809 and GO-2026-6859.
+
+## Protocol support
 
 quic-go is an implementation of the QUIC protocol ([RFC 9000](https://datatracker.ietf.org/doc/html/rfc9000), [RFC 9001](https://datatracker.ietf.org/doc/html/rfc9001), [RFC 9002](https://datatracker.ietf.org/doc/html/rfc9002)) in Go.
 
@@ -39,13 +168,15 @@ Related projects:
 * [masque-go](https://github.com/quic-go/masque-go) implements CONNECT-UDP ([RFC 9298](https://datatracker.ietf.org/doc/html/rfc9298)).
 * [connect-ip-go](https://github.com/quic-go/connect-ip-go) implements CONNECT-IP ([RFC 9484](https://datatracker.ietf.org/doc/html/rfc9484)).
 
-Detailed documentation can be found on [quic-go.net](https://quic-go.net/docs/).
+General documentation for the original library is available on [quic-go.net](https://quic-go.net/docs/).
 
 ## FIPS 140-3
 
-Starting with v0.60, quic-go supports use in FIPS 140-3 environments when built with Go 1.26 or newer, using Go standard library cryptography for the QUIC code paths relevant in FIPS mode; see [FIPS140.md](FIPS140.md) for details.
+See [FIPS140.md](FIPS140.md) for the original library's guidance on QUIC
+code paths that use Go standard library cryptography.
 
-## Projects using quic-go
+<details>
+<summary>Projects using the original quic-go library</summary>
 
 | Project                                                   | Description                                                                                                                                                       | Stars                                                                                               |
 | ---------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -67,16 +198,13 @@ Starting with v0.60, quic-go supports use in FIPS 140-3 environments when built 
 | [v2ray-core](https://github.com/v2fly/v2ray-core)         | A platform for building proxies to bypass network restrictions                                                                                                    | ![GitHub Repo stars](https://img.shields.io/github/stars/v2fly/v2ray-core?style=flat-square)        |
 | [YoMo](https://github.com/yomorun/yomo)                   | Streaming Serverless Framework for Geo-distributed System                                                                                                         | ![GitHub Repo stars](https://img.shields.io/github/stars/yomorun/yomo?style=flat-square)            |
 
-If you'd like to see your project added to this list, please send us a PR.
+</details>
 
-## Release Policy
+## Contact and license
 
-quic-go always aims to support the latest two Go releases.
+Use [cppla/quic-go issues](https://github.com/cppla/quic-go/issues) for bug
+reports and questions. Report sensitive issues privately to the maintainer.
+[SECURITY.md](SECURITY.md) contains reporting information for the source project.
 
-## Contributing
-
-We are always happy to welcome new contributors! We have a number of self-contained issues that are suitable for first-time contributors, they are tagged with [help wanted](https://github.com/apernet/quic-go/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22). If you have any questions, please feel free to reach out by opening an issue or leaving a comment.
-
-## License
-
-The code is licensed under the MIT license. The logo and brand assets are excluded from the MIT license. See [assets/LICENSE.md](https://github.com/apernet/quic-go/tree/master/assets/LICENSE.md) for the full usage policy and details.
+The code retains its [MIT license](LICENSE). The original logo and brand assets
+are covered separately by [assets/LICENSE.md](assets/LICENSE.md).

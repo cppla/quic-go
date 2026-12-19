@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/apernet/quic-go"
@@ -18,6 +19,41 @@ import (
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestDataFrameHeaderWidths(t *testing.T) {
+	for _, typeLen := range []int{1, 2, 4, 8} {
+		for _, lengthLen := range []int{1, 2, 4, 8} {
+			header := quicvarint.AppendWithLen(nil, 0, typeLen)
+			header = quicvarint.AppendWithLen(header, 3, lengthLen)
+			testFrameParserEOF(t, header)
+			body := bytes.NewReader(append(header, "abc"...))
+			fp := frameParser{r: iotest.OneByteReader(body)}
+			f, err := fp.ParseNext(nil)
+			require.NoError(t, err)
+			require.Equal(t, &dataFrame{Length: 3}, f)
+			require.Equal(t, 3, body.Len(), "parser consumed payload bytes")
+		}
+	}
+}
+
+func BenchmarkDataFrameHeader(b *testing.B) {
+	for _, size := range []uint64{32, 4096, 32768} {
+		b.Run(fmt.Sprintf("%d", size), func(b *testing.B) {
+			header := (&dataFrame{Length: size}).Append(nil)
+			var r bytes.Reader
+			// Like QUIC streams, the source only exposes io.Reader.
+			fp := frameParser{r: struct{ io.Reader }{&r}}
+			b.ReportAllocs()
+			for b.Loop() {
+				r.Reset(header)
+				f, err := fp.ParseNext(nil)
+				if err != nil || f.(*dataFrame).Length != size {
+					b.Fatalf("bad DATA header: %v, %v", f, err)
+				}
+			}
+		})
+	}
+}
 
 func testFrameParserEOF(t *testing.T, data []byte) {
 	t.Helper()

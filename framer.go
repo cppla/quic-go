@@ -18,9 +18,8 @@ const (
 	maxControlFrames = 16 << 10
 )
 
-// This is the largest possible size of a stream-related control frame
-// (which is the RESET_STREAM frame).
-const maxStreamControlFrameSize = 25
+// RESET_STREAM_AT has a one-byte type and up to four eight-byte varints.
+const maxStreamControlFrameSize = 1 + 4*8
 
 type streamFrameGetter interface {
 	priority() (urgency int8, incremental bool, generation uint32)
@@ -48,12 +47,19 @@ type queuedStream struct {
 
 type framer struct {
 	mutex sync.Mutex
+	// Written under both locks. Readers hold the lock of the queue being updated.
+	rejected0RTT bool
 
 	activeStreams         map[protocol.StreamID]queuedStream
 	retransmissionStreams map[protocol.StreamID]streamFrameGetter
 
 	incrementalStreams    [8]ringbuffer.RingBuffer[streamQueueEntry]
 	nonIncrementalStreams [8]minheap.Heap[protocol.StreamID, uint32 /* generation */]
+	// Scratch space for blocked heap entries, reused across urgency levels and packets.
+	skippedNonIncremental []streamQueueEntry
+	// A full pass over this urgency level produced no data. Retry on fresh
+	// connection credit, a new stream notification, or a control frame reservation.
+	blockedPass [8]bool
 	// If an urgency level contains both incremental and non-incremental streams,
 	// we round-robin between incremental and non-incremental streams.
 	lastSendWasIncremental [8]bool
@@ -149,7 +155,9 @@ retransmissions:
 				continue
 			}
 			currentUrgency, _, _ := str.priority()
-			if currentUrgency != int8(urgency) {
+			// Only defer repairs to a bucket we haven't visited. A promotion
+			// may share the last send notification with the original loss.
+			if currentUrgency > int8(urgency) {
 				bucket.PopFront()
 				f.retransmissionQueue[currentUrgency].PushBack(id)
 				continue
@@ -157,37 +165,69 @@ retransmissions:
 			// For the last STREAM frame, we'll remove the DataLen field later.
 			frameMaxLen := maxLen + protocol.ByteCount(quicvarint.Len(uint64(maxLen)))
 			sf, hasMoreRetransmissions := str.popRetransmissionFrame(frameMaxLen, v)
+			if sf.Frame != nil {
+				streamFrames = append(streamFrames, sf)
+				l := sf.Frame.Length(v)
+				maxLen -= l
+				lastFrame = sf
+				streamFrameLen += l
+			}
 			if !hasMoreRetransmissions {
 				bucket.PopFront()
 				delete(f.retransmissionStreams, id)
-			}
-			if sf.Frame == nil {
-				// If the retransmission didn't fit, retry it in the next packet.
-				if hasMoreRetransmissions {
-					break retransmissions
-				}
 				continue
 			}
-			streamFrames = append(streamFrames, sf)
-			maxLen -= sf.Frame.Length(v)
-			lastFrame = sf
-			streamFrameLen += sf.Frame.Length(v)
+			if sf.Frame == nil || maxLen < protocol.MinStreamFrameSize {
+				// Finish a promoted stream's batch in place while space allows.
+				// Queue any remaining repairs at its new priority for the next packet.
+				if currentUrgency < int8(urgency) {
+					bucket.PopFront()
+					f.retransmissionQueue[currentUrgency].PushBack(id)
+				}
+				break retransmissions
+			}
 		}
+	}
+	// A RESET_STREAM_AT may have reserved the last connection credit for a
+	// previously blocked stream. Keep its data eligible even across packets.
+	if controlFrameLen > 0 {
+		clear(f.blockedPass[:])
 	}
 	// pop STREAM frames, until less than 128 bytes are left in the packet
 	for urgency := range f.incrementalStreams {
-		numActiveStreams := f.incrementalStreams[urgency].Len() + f.nonIncrementalStreams[urgency].Len()
-
-		for range numActiveStreams {
+		if protocol.MinStreamFrameSize > maxLen {
+			break
+		}
+		remainingIncremental := f.incrementalStreams[urgency].Len()
+		numActiveStreams := remainingIncremental + f.nonIncrementalStreams[urgency].Len()
+		if numActiveStreams == 0 {
+			continue
+		}
+		if f.blockedPass[urgency] && f.connFlowController.SendWindowSize() == 0 {
+			continue
+		}
+		before := len(streamFrames)
+		// A blocked incremental stream must not use up another stream's turn.
+		complete := true
+		for i := range numActiveStreams {
 			if protocol.MinStreamFrameSize > maxLen {
+				complete = false
 				break
 			}
-			sf, blocked := f.getNextStreamFrame(maxLen, int8(urgency), v)
+			var sf ackhandler.StreamFrame
+			var blocked *wire.StreamDataBlockedFrame
+			if remainingIncremental > 0 && (f.nonIncrementalStreams[urgency].Empty() || !f.lastSendWasIncremental[urgency]) {
+				remainingIncremental--
+				sf, blocked = f.getNextIncrementalStreamFrame(maxLen, int8(urgency), v)
+			} else {
+				sf, blocked = f.getNextNonIncrementalStreamFrame(maxLen, int8(urgency), i+1 < numActiveStreams, v)
+			}
 			if sf.Frame != nil {
 				streamFrames = append(streamFrames, sf)
-				maxLen -= sf.Frame.Length(v)
+				l := sf.Frame.Length(v)
+				maxLen -= l
 				lastFrame = sf
-				streamFrameLen += sf.Frame.Length(v)
+				streamFrameLen += l
 			}
 			// If the stream just became blocked on stream flow control, attempt to pack the
 			// STREAM_DATA_BLOCKED into the same packet.
@@ -196,6 +236,7 @@ retransmissions:
 				// In case it doesn't fit, queue it for the next packet.
 				if maxLen < l {
 					f.controlFrames = append(f.controlFrames, blocked)
+					complete = false
 					break
 				}
 				frames = append(frames, ackhandler.Frame{Frame: blocked})
@@ -203,9 +244,15 @@ retransmissions:
 				controlFrameLen += l
 			}
 		}
+		for _, entry := range f.skippedNonIncremental {
+			f.nonIncrementalStreams[urgency].Push(entry.id, entry.generation)
+		}
+		f.skippedNonIncremental = f.skippedNonIncremental[:0]
+		f.blockedPass[urgency] = complete && len(streamFrames) == before &&
+			(!f.nonIncrementalStreams[urgency].Empty() || !f.incrementalStreams[urgency].Empty())
 	}
 
-	// The only way to become blocked on connection-level flow control is by sending STREAM frames.
+	// Report exhaustion of connection-level flow control after packing control and STREAM frames.
 	if isBlocked, offset := f.connFlowController.IsNewlyBlocked(); isBlocked {
 		blocked := &wire.DataBlockedFrame{MaximumData: offset}
 		l := blocked.Length(v)
@@ -221,11 +268,10 @@ retransmissions:
 	f.mutex.Unlock()
 	f.controlFrameMutex.Unlock()
 
-	if lastFrame.Frame != nil {
-		// account for the smaller size of the last STREAM frame
-		streamFrameLen -= lastFrame.Frame.Length(v)
-		lastFrame.Frame.DataLenPresent = false
-		streamFrameLen += lastFrame.Frame.Length(v)
+	if frame := lastFrame.Frame; frame != nil && frame.DataLenPresent {
+		// The last STREAM frame consumes the rest of the packet.
+		streamFrameLen -= protocol.ByteCount(quicvarint.Len(uint64(frame.DataLen())))
+		frame.DataLenPresent = false
 	}
 
 	return frames, streamFrames, controlFrameLen + streamFrameLen
@@ -253,7 +299,7 @@ func (f *framer) appendControlFrames(
 	for id, str := range f.streamsWithControlFrames {
 	start:
 		remainingLen := maxLen - length
-		if remainingLen <= maxStreamControlFrameSize {
+		if remainingLen < maxStreamControlFrameSize {
 			break
 		}
 		fr, ok, hasMore := str.getControlFrame(now)
@@ -295,11 +341,40 @@ func (f *framer) QueuedTooManyControlFrames() bool {
 	return f.queuedTooManyControlFrames
 }
 
+// Rejected 0-RTT streams can finish notifying the framer after their IDs
+// have been reused. Check under the queue lock so rejection cannot occur
+// between the check and enqueueing the notification.
+func fromRejected0RTT(stream any) bool {
+	var send *SendStream
+	switch s := stream.(type) {
+	case *Stream:
+		send = s.sendStr
+	case *SendStream:
+		send = s
+	case *ReceiveStream:
+		s.mutex.Lock()
+		rejected := s.closeForShutdownErr == Err0RTTRejected
+		s.mutex.Unlock()
+		return rejected
+	default:
+		return false
+	}
+	send.mutex.Lock()
+	rejected := send.shutdownErr == Err0RTTRejected
+	send.mutex.Unlock()
+	return rejected
+}
+
 func (f *framer) AddActiveStream(id protocol.StreamID, str streamFrameGetter) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
+	if f.rejected0RTT && fromRejected0RTT(str) {
+		return
+	}
 
 	urgency, incremental, generation := str.priority()
+	// Even an already active stream might have reserved data since the last pass.
+	f.blockedPass[urgency] = false
 	if activeStr, ok := f.activeStreams[id]; ok && activeStr.generation == generation {
 		return
 	}
@@ -314,6 +389,9 @@ func (f *framer) AddActiveStream(id protocol.StreamID, str streamFrameGetter) {
 func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFrameGetter) {
 	f.mutex.Lock()
 	defer f.mutex.Unlock()
+	if f.rejected0RTT && fromRejected0RTT(str) {
+		return
+	}
 
 	urgency, _, _ := str.priority()
 	if _, ok := f.retransmissionStreams[id]; ok {
@@ -326,6 +404,9 @@ func (f *framer) AddStreamWithRetransmission(id protocol.StreamID, str streamFra
 func (f *framer) AddStreamWithControlFrames(id protocol.StreamID, str streamControlFrameGetter) {
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
+	if f.rejected0RTT && fromRejected0RTT(str) {
+		return
+	}
 
 	if _, ok := f.streamsWithControlFrames[id]; !ok {
 		f.streamsWithControlFrames[id] = str
@@ -340,6 +421,7 @@ func (f *framer) RemoveActiveStream(id protocol.StreamID) {
 	// We don't delete the stream from the ring buffers and heaps,
 	// since we'd have to find it there first.
 	// Instead, we check if the stream is still in active when appending STREAM frames.
+	clear(f.blockedPass[:])
 	delete(f.activeStreams, id)
 	delete(f.retransmissionStreams, id)
 }
@@ -354,6 +436,7 @@ func (f *framer) UpdateStreamPriority(id protocol.StreamID) {
 	}
 	urgency, incremental, generation := str.priority()
 	if str.generation != generation {
+		clear(f.blockedPass[:])
 		// Leave the old queue entry in place. It will be discarded when it reaches
 		// the front of that queue and no longer matches the stream's generation.
 		if incremental {
@@ -364,17 +447,6 @@ func (f *framer) UpdateStreamPriority(id protocol.StreamID) {
 		str.generation = generation
 		f.activeStreams[id] = str
 	}
-}
-
-func (f *framer) getNextStreamFrame(
-	maxLen protocol.ByteCount,
-	urgency int8,
-	v protocol.Version,
-) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame) {
-	if f.nonIncrementalStreams[urgency].Empty() || (!f.lastSendWasIncremental[urgency] && !f.incrementalStreams[urgency].Empty()) {
-		return f.getNextIncrementalStreamFrame(maxLen, urgency, v)
-	}
-	return f.getNextNonIncrementalStreamFrame(maxLen, urgency, v)
 }
 
 func (f *framer) getNextIncrementalStreamFrame(
@@ -407,6 +479,7 @@ func (f *framer) getNextIncrementalStreamFrame(
 func (f *framer) getNextNonIncrementalStreamFrame(
 	maxLen protocol.ByteCount,
 	urgency int8,
+	moreTurns bool,
 	v protocol.Version,
 ) (ackhandler.StreamFrame, *wire.StreamDataBlockedFrame) {
 	queue := &f.nonIncrementalStreams[urgency]
@@ -428,6 +501,11 @@ func (f *framer) getNextNonIncrementalStreamFrame(
 	frame, blocked, hasMoreData := f.popStreamFrame(id, str, maxLen, v)
 	if !hasMoreData {
 		queue.Pop()
+	} else if frame.Frame == nil && moreTurns {
+		// Later streams may still send reserved bytes or a FIN with no connection credit.
+		// Skip this blocked head until the end of this packet, preserving its priority.
+		queue.Pop()
+		f.skippedNonIncremental = append(f.skippedNonIncremental, streamQueueEntry{id: id, generation: queuedGeneration})
 	}
 	f.lastSendWasIncremental[urgency] = false
 	return frame, blocked
@@ -454,10 +532,13 @@ func (f *framer) popStreamFrame(
 }
 
 func (f *framer) Handle0RTTRejection() {
-	f.mutex.Lock()
-	defer f.mutex.Unlock()
+	// Match Append's lock order.
 	f.controlFrameMutex.Lock()
 	defer f.controlFrameMutex.Unlock()
+	f.mutex.Lock()
+	defer f.mutex.Unlock()
+
+	f.rejected0RTT = true
 
 	for urgency := range f.incrementalStreams {
 		f.incrementalStreams[urgency].Clear()
@@ -465,6 +546,7 @@ func (f *framer) Handle0RTTRejection() {
 		f.lastSendWasIncremental[urgency] = false
 		f.retransmissionQueue[urgency].Clear()
 	}
+	clear(f.blockedPass[:])
 	clear(f.activeStreams)
 	clear(f.retransmissionStreams)
 	clear(f.streamsWithControlFrames)

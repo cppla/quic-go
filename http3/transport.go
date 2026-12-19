@@ -39,8 +39,9 @@ type RoundTripOpt struct {
 
 type clientConn interface {
 	OpenRequestStream(context.Context) (*RequestStream, error)
-	RoundTrip(*http.Request) (*http.Response, error)
+	roundTrip(*http.Request) (*http.Response, error)
 	handleUnidirectionalStream(*quic.ReceiveStream)
+	hasActiveStreams() bool
 }
 
 type roundTripperWithCount struct {
@@ -50,7 +51,8 @@ type roundTripperWithCount struct {
 	conn       *quic.Conn
 	clientConn clientConn
 
-	useCount atomic.Int64
+	useCount     atomic.Int64
+	drainPending atomic.Bool
 }
 
 func (r *roundTripperWithCount) Close() error {
@@ -60,6 +62,55 @@ func (r *roundTripperWithCount) Close() error {
 		return r.conn.CloseWithError(0, "")
 	}
 	return nil
+}
+
+// joinDial acquires a reference only while a pending dial still has
+// waiters. Once it reaches zero the last waiter owns cancellation.
+func (r *roundTripperWithCount) joinDial() bool {
+	for n := r.useCount.Load(); n > 0; n = r.useCount.Load() {
+		if r.useCount.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *roundTripperWithCount) release() {
+	if r.useCount.Add(-1) != 0 {
+		return
+	}
+	select {
+	case <-r.dialing:
+	default:
+		r.cancel()
+		return
+	}
+	// Another request may have acquired the published connection between
+	// Add and retirement. Recheck after eviction has barred new callers.
+	if !r.drainPending.Load() || r.useCount.Load() != 0 || !r.drainPending.Swap(false) {
+		return
+	}
+	// No new requests can acquire this connection. A sibling may still be
+	// reading a response or uploading a request after RoundTrip returned.
+	if c, ok := r.clientConn.(*ClientConn); ok {
+		c.retire()
+		return
+	}
+	r.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+}
+
+func (r *roundTripperWithCount) inUse() bool {
+	if r.useCount.Load() != 0 {
+		return true
+	}
+	select {
+	case <-r.dialing:
+		// RoundTrip returns at the response headers. The stream can remain
+		// active until both halves of the request and response have closed.
+		return r.clientConn != nil && r.clientConn.hasActiveStreams()
+	default:
+		return false // no waiters for the pending dial
+	}
 }
 
 // Transport implements the [http.RoundTripper] interface.
@@ -76,6 +127,9 @@ type Transport struct {
 	// connections for requests.
 	// If [Transport.Dial] is nil, a [net.UDPConn] will be created at the first request
 	// and will be reused for subsequent connections to other servers.
+	// A dial may serve multiple requests. Its context carries the first request's
+	// values. The transport cancels it when the last waiting request leaves.
+	// A custom dialer can set its own connection setup timeout.
 	Dial func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error)
 
 	// Enable support for HTTP/3 datagrams (RFC 9297).
@@ -102,12 +156,16 @@ type Transport struct {
 
 	mutex sync.Mutex
 
-	initOnce sync.Once
-	initErr  error
+	initOnce    sync.Once
+	initErr     error
+	closeOnce   sync.Once
+	closeErr    error
+	idleClosers sync.WaitGroup // clients detached by CloseIdleConnections
 
 	newClientConn func(*quic.Conn) clientConn
 
 	clients   map[string]*roundTripperWithCount
+	draining  map[*quic.Conn]struct{}
 	transport *quic.Transport
 	closed    bool
 }
@@ -168,52 +226,57 @@ func (t *Transport) init() error {
 
 // RoundTripOpt is like [Transport.RoundTrip], but takes options.
 func (t *Transport) RoundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
-	rsp, err := t.roundTripOpt(req, opt)
-	if err != nil {
-		if req.Body != nil {
-			req.Body.Close()
-		}
+	if err := t.checkRequest(req); err != nil {
+		closeRequestBody(req)
 		return nil, err
 	}
-	return rsp, nil
+	return t.doRoundTripOpt(req, opt, false)
 }
 
-func (t *Transport) roundTripOpt(req *http.Request, opt RoundTripOpt) (*http.Response, error) {
+func (t *Transport) checkRequest(req *http.Request) error {
 	t.initOnce.Do(func() { t.initErr = t.init() })
 	if t.initErr != nil {
-		return nil, t.initErr
+		return t.initErr
 	}
 
 	if req.URL == nil {
-		return nil, errors.New("http3: nil Request.URL")
+		return errors.New("http3: nil Request.URL")
 	}
 	if req.URL.Scheme != "https" {
-		return nil, fmt.Errorf("http3: unsupported protocol scheme: %s", req.URL.Scheme)
+		return fmt.Errorf("http3: unsupported protocol scheme: %s", req.URL.Scheme)
 	}
 	if req.URL.Host == "" {
-		return nil, errors.New("http3: no Host in request URL")
+		return errors.New("http3: no Host in request URL")
 	}
 	if req.Header == nil {
-		return nil, errors.New("http3: nil Request.Header")
+		return errors.New("http3: nil Request.Header")
 	}
 	if req.Method != "" && !validMethod(req.Method) {
-		return nil, fmt.Errorf("http3: invalid method %q", req.Method)
+		return fmt.Errorf("http3: invalid method %q", req.Method)
 	}
 	for k, vv := range req.Header {
 		if !httpguts.ValidHeaderFieldName(k) {
-			return nil, fmt.Errorf("http3: invalid http header field name %q", k)
+			return fmt.Errorf("http3: invalid http header field name %q", k)
 		}
 		for _, v := range vv {
 			if !httpguts.ValidHeaderFieldValue(v) {
-				return nil, fmt.Errorf("http3: invalid http header field value for key %q", k)
+				return fmt.Errorf("http3: invalid http header field value for key %q", k)
 			}
 		}
 	}
 
-	return t.doRoundTripOpt(req, opt, false)
+	return nil
 }
 
 func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetried bool) (*http.Response, error) {
+	// Each attempt owns its own body, including one returned by GetBody.
+	// After the handoff the upload may outlive this call.
+	ownsBody := true
+	defer func() {
+		if ownsBody {
+			closeRequestBody(req)
+		}
+	}()
 	hostname := authorityAddr(hostnameFromURL(req.URL))
 	trace := httptrace.ContextClientTrace(req.Context())
 	traceGetConn(trace, hostname)
@@ -221,39 +284,36 @@ func (t *Transport) doRoundTripOpt(req *http.Request, opt RoundTripOpt, isRetrie
 	if err != nil {
 		return nil, err
 	}
-
 	select {
 	case <-cl.dialing:
 	case <-req.Context().Done():
+		cl.release()
 		return nil, context.Cause(req.Context())
 	}
 
 	if cl.dialErr != nil {
-		t.removeClient(hostname)
+		cl.release()
 		return nil, cl.dialErr
 	}
-	defer cl.useCount.Add(-1)
 	traceGotConn(trace, cl.conn, isReused)
-	rsp, err := cl.clientConn.RoundTrip(req)
-	if err != nil {
-		// request aborted due to context cancellation
-		select {
-		case <-req.Context().Done():
-			return nil, err
-		default:
-		}
-		if isRetried {
-			return nil, err
-		}
-
-		t.removeClient(hostname)
-		req, err = canRetryRequest(err, req)
-		if err != nil {
-			return nil, err
-		}
-		return t.doRoundTripOpt(req, opt, true)
+	rsp, err := cl.clientConn.roundTrip(req)
+	_, ownsBody = err.(*errConnUnusable)
+	if err == nil || req.Context().Err() != nil {
+		cl.release()
+		return rsp, err
 	}
-	return rsp, nil
+	t.removeClient(hostname, cl)
+	cl.release() // don't keep the failed connection alive during a retry
+	if isRetried {
+		return nil, err
+	}
+
+	next, err := canRetryRequest(err, req)
+	if err != nil {
+		return nil, err
+	}
+	ownsBody = false
+	return t.doRoundTripOpt(next, opt, true)
 }
 
 func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
@@ -262,10 +322,13 @@ func canRetryRequest(err error, req *http.Request) (*http.Request, error) {
 		return req, nil
 	}
 
-	// If the request stream is reset, we can only be sure that the request wasn't processed
-	// if the error code is H3_REQUEST_REJECTED.
+	// Only a peer reset of this stream with H3_REQUEST_REJECTED means
+	// the request went unprocessed. A connection close can use the same code.
 	e, ok := errors.AsType[*Error](err)
-	if !ok || e.ErrorCode != ErrCodeRequestRejected {
+	if !ok || !e.Remote || e.ErrorCode != ErrCodeRequestRejected {
+		return nil, err
+	}
+	if _, ok := errors.AsType[*quic.StreamError](e); !ok {
 		return nil, err
 	}
 	// if the body is nil (or http.NoBody), it's safe to reuse this request and its body
@@ -292,51 +355,77 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func (t *Transport) getClient(ctx context.Context, hostname string, onlyCached bool) (rtc *roundTripperWithCount, isReused bool, err error) {
-	t.mutex.Lock()
+	var cl *roundTripperWithCount
+	for {
+		t.mutex.Lock()
+		if t.closed {
+			t.mutex.Unlock()
+			return nil, false, ErrTransportClosed
+		}
+		if err := context.Cause(ctx); err != nil {
+			t.mutex.Unlock()
+			return nil, false, err
+		}
+
+		cl = t.clients[hostname]
+		if cl == nil {
+			break
+		}
+		select {
+		case <-cl.dialing:
+			if cl.dialErr != nil {
+				// A failed dial can finish before it evicts itself.
+				delete(t.clients, hostname)
+				cl = nil
+			} else {
+				select {
+				case <-cl.conn.HandshakeComplete():
+					isReused = true
+				default:
+				}
+			}
+		default:
+			joined := cl.joinDial()
+			t.mutex.Unlock()
+			if joined {
+				return cl, false, nil
+			}
+			// The last waiter left. A custom dialer may still return a
+			// usable connection. Recheck the cache after cleanup without
+			// passing the old dial's cancellation to a new request.
+			select {
+			case <-ctx.Done():
+				return nil, false, context.Cause(ctx)
+			case <-cl.dialing:
+			}
+			continue
+		}
+		break
+	}
 	defer t.mutex.Unlock()
-	if t.closed {
-		return nil, false, ErrTransportClosed
-	}
-
-	if t.clients == nil {
-		t.clients = make(map[string]*roundTripperWithCount)
-	}
-
-	cl, ok := t.clients[hostname]
-	if !ok {
+	if cl == nil {
 		if onlyCached {
 			return nil, false, ErrNoCachedConn
 		}
-		ctx, cancel := context.WithCancel(ctx)
+		if t.clients == nil {
+			t.clients = make(map[string]*roundTripperWithCount)
+		}
+		// The first request can leave before the remaining waiters.
+		ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		cl = &roundTripperWithCount{
 			dialing: make(chan struct{}),
 			cancel:  cancel,
 		}
-		go func() {
-			defer close(cl.dialing)
-			defer cancel()
-			conn, rt, err := t.dial(ctx, hostname)
-			if err != nil {
-				cl.dialErr = err
-				return
-			}
-			cl.conn = conn
-			cl.clientConn = rt
-		}()
 		t.clients[hostname] = cl
-	}
-	select {
-	case <-cl.dialing:
-		if cl.dialErr != nil {
-			delete(t.clients, hostname)
-			return nil, false, cl.dialErr
-		}
-		select {
-		case <-cl.conn.HandshakeComplete():
-			isReused = true
-		default:
-		}
-	default:
+		go func() {
+			cl.conn, cl.clientConn, cl.dialErr = t.dial(ctx, hostname)
+			cancel()
+			// Publish the result before re-entering the transport.
+			close(cl.dialing)
+			if cl.dialErr != nil {
+				t.removeClient(hostname, cl)
+			}
+		}()
 	}
 	cl.useCount.Add(1)
 	return cl, isReused, nil
@@ -417,13 +506,35 @@ func (t *Transport) resolveUDPAddr(ctx context.Context, network, addr string) (*
 	return &net.UDPAddr{IP: ip.IP, Port: port, Zone: ip.Zone}, nil
 }
 
-func (t *Transport) removeClient(hostname string) {
+func (t *Transport) removeClient(hostname string, failed *roundTripperWithCount) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	if t.clients == nil {
+	// A concurrent request might already have replaced the failed client.
+	if t.clients[hostname] != failed {
 		return
 	}
 	delete(t.clients, hostname)
+	conn := failed.conn
+	if conn == nil || conn.Context().Err() != nil {
+		return
+	}
+	// Keep ownership until the connection closes, including for custom Dial.
+	// The request removing it still holds a reference.
+	failed.drainPending.Store(true)
+	t.trackDrainingLocked(conn)
+}
+
+// trackDrainingLocked keeps detached connections reachable by Transport.Close.
+func (t *Transport) trackDrainingLocked(conn *quic.Conn) {
+	if t.draining == nil {
+		t.draining = make(map[*quic.Conn]struct{})
+	}
+	t.draining[conn] = struct{}{}
+	context.AfterFunc(conn.Context(), func() {
+		t.mutex.Lock()
+		delete(t.draining, conn)
+		t.mutex.Unlock()
+	})
 }
 
 // NewClientConn creates a new HTTP/3 client connection on top of a QUIC connection.
@@ -473,25 +584,39 @@ func (t *Transport) NewRawClientConn(conn *quic.Conn) *RawClientConn {
 // Close closes the QUIC connections that this Transport has used.
 // A Transport cannot be used after it has been closed.
 func (t *Transport) Close() error {
+	t.closeOnce.Do(func() { t.closeErr = t.close() })
+	return t.closeErr
+}
+
+func (t *Transport) close() error {
+	// Wait for an in-progress init, or prevent a later request from opening
+	// a UDP socket after Close.
+	t.initOnce.Do(func() { t.initErr = ErrTransportClosed })
 	t.mutex.Lock()
-	defer t.mutex.Unlock()
-	for _, cl := range t.clients {
-		if err := cl.Close(); err != nil {
-			return err
-		}
+	t.closed = true
+	clients, draining := t.clients, t.draining
+	t.clients, t.draining = nil, nil
+	t.mutex.Unlock()
+
+	// A custom Dial or a trace callback may call CloseIdleConnections
+	// during cancellation. Never wait for it while holding the pool lock.
+	for _, cl := range clients {
+		cl.cancel()
 	}
-	t.clients = nil
+	var err error
+	for _, cl := range clients {
+		err = errors.Join(err, cl.Close())
+	}
+	for conn := range draining {
+		conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+	}
+	// Each detached client can still be dialing on the shared UDP socket.
+	t.idleClosers.Wait()
 	if t.transport != nil {
-		if err := t.transport.Close(); err != nil {
-			return err
-		}
-		if err := t.transport.Conn.Close(); err != nil {
-			return err
-		}
+		err = errors.Join(err, t.transport.Close(), t.transport.Conn.Close())
 		t.transport = nil
 	}
-	t.closed = true
-	return nil
+	return err
 }
 
 func hostnameFromURL(url *url.URL) string {
@@ -523,17 +648,62 @@ func isNotToken(r rune) bool {
 	return !httpguts.IsTokenRune(r)
 }
 
+// drainIdle runs after detaching an idle client with the dial result published.
+// HTTP/3 can finish both directions before QUIC has queued or acknowledged
+// the final DATA and FIN. Close fully drained connections synchronously.
+func (t *Transport) drainIdle(cl *roundTripperWithCount) bool {
+	cc, ok := cl.clientConn.(*ClientConn)
+	if !ok {
+		return false
+	}
+	select {
+	case <-cl.conn.OutgoingBidirectionalStreamsDone():
+		return false
+	default:
+	}
+
+	t.mutex.Lock()
+	if t.closed {
+		// Close is waiting for idleClosers and no longer owns this client.
+		t.mutex.Unlock()
+		return false
+	}
+	t.trackDrainingLocked(cl.conn)
+	t.mutex.Unlock()
+	cc.retire()
+	return true
+}
+
 // CloseIdleConnections closes any QUIC connections in the transport's pool that are currently idle.
 // An idle connection is one that was previously used for requests but is now sitting unused.
 // This method does not interrupt any connections currently in use.
 // It also does not affect connections obtained via [Transport.NewClientConn].
 func (t *Transport) CloseIdleConnections() {
+	var idle []*roundTripperWithCount
 	t.mutex.Lock()
-	defer t.mutex.Unlock()
 	for hostname, cl := range t.clients {
-		if cl.useCount.Load() == 0 {
-			cl.Close()
+		if !cl.inUse() {
 			delete(t.clients, hostname)
+			idle = append(idle, cl)
+		}
+	}
+	if len(idle) == 0 {
+		t.mutex.Unlock()
+		return
+	}
+	t.idleClosers.Add(1)
+	t.mutex.Unlock()
+	defer t.idleClosers.Done()
+	for _, cl := range idle {
+		select {
+		case <-cl.dialing:
+			if !t.drainIdle(cl) {
+				cl.Close()
+			}
+		default:
+			// The last waiter left. Dial itself might be calling this
+			// method while handling cancellation. Don't wait on its stack.
+			t.idleClosers.Go(func() { cl.Close() })
 		}
 	}
 }

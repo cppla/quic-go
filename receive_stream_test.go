@@ -24,6 +24,27 @@ type readerWithTimeout struct {
 	Timeout time.Duration
 }
 
+// BenchmarkReceiveStreamSmallReads consumes one 1024-byte frame in 64
+// application reads. It includes flow control but no network or TLS work.
+func BenchmarkReceiveStreamSmallReads(b *testing.B) {
+	str := newReceiveStream(42, nil, newTestStreamFlowController(42))
+	data := make([]byte, 1024)
+	buf := make([]byte, 16)
+	var offset protocol.ByteCount
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := str.handleStreamFrame(&wire.StreamFrame{Offset: offset, Data: data}, monotime.Now()); err != nil {
+			b.Fatal(err)
+		}
+		for range len(data) / len(buf) {
+			if n, err := str.Read(buf); err != nil || n != len(buf) {
+				b.Fatalf("read returned %d, %v", n, err)
+			}
+		}
+		offset += protocol.ByteCount(len(data))
+	}
+}
+
 func (r *readerWithTimeout) Read(p []byte) (n int, err error) {
 	done := make(chan struct{})
 	go func() {
@@ -1076,6 +1097,67 @@ func TestReceiveStreamResetStreamAtAfterReadOffset(t *testing.T) {
 	require.ErrorIs(t, err, &StreamError{StreamID: 42, ErrorCode: 1337, Remote: true})
 	require.Equal(t, 2, n)
 	require.Equal(t, []byte("ar"), b)
+}
+
+func TestReceiveStreamResetStreamAtUnblocksReaders(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		local     bool
+		peekFirst bool
+	}{
+		{"CancelRead/Read", true, false},
+		{"CancelRead/Peek", true, true},
+		{"ReducedReliableSize/Read", false, false},
+		{"ReducedReliableSize/Peek", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const id protocol.StreamID = 42
+				sender := NewMockStreamSender(gomock.NewController(t))
+				str := newReceiveStream(id, sender, newTestStreamFlowController(id))
+				defer str.closeForShutdown(assert.AnError)
+				require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{
+					StreamID: id, ErrorCode: 1337, FinalSize: 10, ReliableSize: 6,
+				}, monotime.Now()))
+
+				first, second := str.Read, str.Peek
+				if tc.peekFirst {
+					first, second = second, first
+				}
+				type result struct {
+					n   int
+					err error
+				}
+				results := make(chan result, 2)
+				// Let the first call consume the RESET_STREAM_AT notification
+				// and block on missing data before the other call starts.
+				for _, read := range []func([]byte) (int, error){first, second} {
+					go func() {
+						n, err := read(make([]byte, 1))
+						results <- result{n, err}
+					}()
+					synctest.Wait()
+					require.Empty(t, results)
+				}
+
+				sender.EXPECT().onStreamCompleted(id)
+				if tc.local {
+					str.CancelRead(1234)
+				} else {
+					require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{
+						StreamID: id, ErrorCode: 1337, FinalSize: 10, ReliableSize: 0,
+					}, monotime.Now()))
+				}
+				synctest.Wait()
+				require.Len(t, results, 2)
+				for range 2 {
+					res := <-results
+					require.Zero(t, res.n)
+					require.ErrorIs(t, res.err, &StreamError{StreamID: id, ErrorCode: 1337, Remote: true})
+				}
+			})
+		})
+	}
 }
 
 func TestReceiveStreamMultipleResetStreamAt(t *testing.T) {

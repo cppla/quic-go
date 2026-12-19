@@ -3,20 +3,32 @@ package self_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
+	"net/http"
 	"testing"
 	"time"
 
 	"github.com/apernet/quic-go"
+	"github.com/apernet/quic-go/http3"
 
 	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkHandshake(b *testing.B) {
+	benchmarkHandshake(b, tlsConfig, tlsClientConfig, nil)
+}
+
+func BenchmarkChromeParrotHandshake(b *testing.B) {
+	server, client := chromeCompatibleTLSConfigs(b)
+	benchmarkHandshake(b, server, client, &quic.Config{ChromeParrot: true})
+}
+
+func benchmarkHandshake(b *testing.B, serverTLS, clientTLS *tls.Config, clientConfig *quic.Config) {
 	b.ReportAllocs()
 
-	ln, err := quic.Listen(newUDPConnLocalhost(b), tlsConfig, nil)
+	ln, err := quic.Listen(newUDPConnLocalhost(b), serverTLS, nil)
 	require.NoError(b, err)
 	defer ln.Close()
 
@@ -35,13 +47,63 @@ func BenchmarkHandshake(b *testing.B) {
 	defer tr.Close()
 
 	for b.Loop() {
-		c, err := tr.Dial(context.Background(), ln.Addr(), tlsClientConfig, nil)
+		c, err := tr.Dial(context.Background(), ln.Addr(), clientTLS, clientConfig)
 		if err != nil {
 			b.Fatalf("error dialing: %v", err)
 		}
 		serverConn := <-connChan
 		serverConn.CloseWithError(0, "")
 		c.CloseWithError(0, "")
+	}
+}
+
+// BenchmarkHTTP3Connect measures one round trip on an established CONNECT
+// stream. Every response is checked and handshake time is excluded.
+func BenchmarkHTTP3Connect(b *testing.B) {
+	for _, size := range []int{64, 4096, 32 << 10, 1 << 20} {
+		b.Run(fmt.Sprintf("%d", size), func(b *testing.B) {
+			serverTLS, clientTLS := chromeCompatibleTLSConfigs(b)
+			ln, err := quic.ListenEarly(newUDPConnLocalhost(b), http3.ConfigureTLSConfig(serverTLS), nil)
+			require.NoError(b, err)
+			defer ln.Close()
+			s := &http3.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				buf := make([]byte, size)
+				for {
+					if _, err := io.ReadFull(r.Body, buf); err != nil {
+						return
+					}
+					if _, err := w.Write(buf); err != nil {
+						return
+					}
+					w.(http.Flusher).Flush()
+				}
+			})}
+			go s.ServeListener(ln)
+			defer s.Close()
+			tr := &http3.Transport{TLSClientConfig: clientTLS, QUICConfig: &quic.Config{ChromeParrot: true}}
+			defer tr.Close()
+			reader, writer := io.Pipe()
+			defer writer.Close()
+			req, err := http.NewRequestWithContext(b.Context(), http.MethodConnect, "https://"+ln.Addr().String(), reader)
+			require.NoError(b, err)
+			resp, err := tr.RoundTrip(req)
+			require.NoError(b, err)
+			defer resp.Body.Close()
+			require.Equal(b, http.StatusOK, resp.StatusCode)
+			payload, got := GeneratePRData(size), make([]byte, size)
+			b.ReportAllocs()
+			for b.Loop() {
+				payload[0]++
+				if _, err := writer.Write(payload); err != nil {
+					b.Fatal(err)
+				}
+				if _, err := io.ReadFull(resp.Body, got); err != nil || !bytes.Equal(got, payload) {
+					b.Fatalf("incorrect CONNECT echo: %v", err)
+				}
+			}
+		})
 	}
 }
 

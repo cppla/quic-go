@@ -218,11 +218,13 @@ func (s *Stream) popStreamFrame(maxBytes protocol.ByteCount, v protocol.Version)
 }
 
 func (s *Stream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, ok, hasMore bool) {
-	f, ok, _ := s.sendStr.getControlFrame(now)
+	f, ok, sendPending := s.sendStr.getControlFrame(now)
 	if ok {
 		return f, true, true
 	}
-	return s.receiveStr.getControlFrame(now)
+	// Keep a reset waiting for MAX_DATA scheduled while serving the read side.
+	f, ok, recvPending := s.receiveStr.getControlFrame(now)
+	return f, ok, sendPending || recvPending
 }
 
 // SetReadDeadline sets the deadline for future [Stream.Read] calls.

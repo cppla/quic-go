@@ -8,6 +8,16 @@ import (
 	"github.com/apernet/quic-go/quicvarint"
 )
 
+// ReserveConnectionWindowIncrease holds the difference between the initial
+// and maximum connection receive windows for one growth attempt. This disables
+// ordinary connection window auto-tuning. Only a fully consumed credit limit
+// with no read credit to return can trigger the attempt. A refusal by
+// AllowConnectionWindowIncrease is final for this connection.
+// Call this before dialing or listening.
+func (c *Config) ReserveConnectionWindowIncrease() {
+	c.reserveConnectionWindowIncrease = true
+}
+
 // Clone clones a Config.
 func (c *Config) Clone() *Config {
 	copy := *c
@@ -150,5 +160,6 @@ func populateConfig(config *Config) *Config {
 		DisablePathManager:               config.DisablePathManager,
 		ChromeParrot:                     config.ChromeParrot,
 		ChromeParrotSessionCache:         config.ChromeParrotSessionCache,
+		reserveConnectionWindowIncrease:  config.reserveConnectionWindowIncrease,
 	}
 }

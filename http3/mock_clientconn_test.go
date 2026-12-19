@@ -81,45 +81,6 @@ func (c *MockClientConnOpenRequestStreamCall) DoAndReturn(f func(context.Context
 	return c
 }
 
-// RoundTrip mocks base method.
-func (m *MockClientConn) RoundTrip(arg0 *http.Request) (*http.Response, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RoundTrip", arg0)
-	ret0, _ := ret[0].(*http.Response)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// RoundTrip indicates an expected call of RoundTrip.
-func (mr *MockClientConnMockRecorder) RoundTrip(arg0 any) *MockClientConnRoundTripCall {
-	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RoundTrip", reflect.TypeOf((*MockClientConn)(nil).RoundTrip), arg0)
-	return &MockClientConnRoundTripCall{Call: call}
-}
-
-// MockClientConnRoundTripCall wrap *gomock.Call
-type MockClientConnRoundTripCall struct {
-	*gomock.Call
-}
-
-// Return rewrite *gomock.Call.Return
-func (c *MockClientConnRoundTripCall) Return(arg0 *http.Response, arg1 error) *MockClientConnRoundTripCall {
-	c.Call = c.Call.Return(arg0, arg1)
-	return c
-}
-
-// Do rewrite *gomock.Call.Do
-func (c *MockClientConnRoundTripCall) Do(f func(*http.Request) (*http.Response, error)) *MockClientConnRoundTripCall {
-	c.Call = c.Call.Do(f)
-	return c
-}
-
-// DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockClientConnRoundTripCall) DoAndReturn(f func(*http.Request) (*http.Response, error)) *MockClientConnRoundTripCall {
-	c.Call = c.Call.DoAndReturn(f)
-	return c
-}
-
 // handleUnidirectionalStream mocks base method.
 func (m *MockClientConn) handleUnidirectionalStream(arg0 *quic.ReceiveStream) {
 	m.ctrl.T.Helper()
@@ -152,6 +113,83 @@ func (c *MockClientConnhandleUnidirectionalStreamCall) Do(f func(*quic.ReceiveSt
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockClientConnhandleUnidirectionalStreamCall) DoAndReturn(f func(*quic.ReceiveStream)) *MockClientConnhandleUnidirectionalStreamCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// hasActiveStreams mocks base method.
+func (m *MockClientConn) hasActiveStreams() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "hasActiveStreams")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// hasActiveStreams indicates an expected call of hasActiveStreams.
+func (mr *MockClientConnMockRecorder) hasActiveStreams() *MockClientConnhasActiveStreamsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "hasActiveStreams", reflect.TypeOf((*MockClientConn)(nil).hasActiveStreams))
+	return &MockClientConnhasActiveStreamsCall{Call: call}
+}
+
+// MockClientConnhasActiveStreamsCall wrap *gomock.Call
+type MockClientConnhasActiveStreamsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockClientConnhasActiveStreamsCall) Return(arg0 bool) *MockClientConnhasActiveStreamsCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockClientConnhasActiveStreamsCall) Do(f func() bool) *MockClientConnhasActiveStreamsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockClientConnhasActiveStreamsCall) DoAndReturn(f func() bool) *MockClientConnhasActiveStreamsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// roundTrip mocks base method.
+func (m *MockClientConn) roundTrip(arg0 *http.Request) (*http.Response, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "roundTrip", arg0)
+	ret0, _ := ret[0].(*http.Response)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// roundTrip indicates an expected call of roundTrip.
+func (mr *MockClientConnMockRecorder) roundTrip(arg0 any) *MockClientConnroundTripCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "roundTrip", reflect.TypeOf((*MockClientConn)(nil).roundTrip), arg0)
+	return &MockClientConnroundTripCall{Call: call}
+}
+
+// MockClientConnroundTripCall wrap *gomock.Call
+type MockClientConnroundTripCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockClientConnroundTripCall) Return(arg0 *http.Response, arg1 error) *MockClientConnroundTripCall {
+	c.Call = c.Call.Return(arg0, arg1)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockClientConnroundTripCall) Do(f func(*http.Request) (*http.Response, error)) *MockClientConnroundTripCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockClientConnroundTripCall) DoAndReturn(f func(*http.Request) (*http.Response, error)) *MockClientConnroundTripCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

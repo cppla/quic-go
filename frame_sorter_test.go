@@ -18,6 +18,23 @@ type callbackTracker struct {
 	cb     func()
 }
 
+func BenchmarkFrameSorterInOrder(b *testing.B) {
+	s := newFrameSorter()
+	data := make([]byte, 1200)
+	var pos protocol.ByteCount
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := s.Push(data, pos, nil); err != nil {
+			b.Fatal(err)
+		}
+		offset, got, _ := s.Pop()
+		if offset != pos || len(got) != len(data) {
+			b.Fatalf("expected frame at %d, got %d bytes at %d", pos, len(got), offset)
+		}
+		pos += protocol.ByteCount(len(data))
+	}
+}
+
 func (t *callbackTracker) WasCalled() bool { return *t.called }
 
 func getFrameSorterTestCallback(t *testing.T) (func(), callbackTracker) {

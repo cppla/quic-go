@@ -12,6 +12,7 @@ import (
 
 type connectionFlowController struct {
 	receiveFlowController
+	windowReserve protocol.ByteCount // protected by the receive mutex
 
 	// Protects send-side state, which TryWriteAll can access from application goroutines.
 	sendMutex     sync.Mutex
@@ -66,7 +67,30 @@ func (c *connectionFlowController) AddBytesRead(n protocol.ByteCount) (hasWindow
 	defer c.mutex.Unlock()
 
 	c.addBytesRead(n)
-	return c.hasWindowUpdate()
+	return c.shouldQueueWindowUpdate()
+}
+
+// A set of paused streams can consume all connection credit even though
+// the application has read less than the usual update threshold. In that
+// case, return any available credit so other streams can make progress.
+// Check on reads and sends because the peer can fill the window after the
+// last application read. The caller holds the receive mutex.
+func (c *connectionFlowController) shouldQueueWindowUpdate() bool {
+	if c.receiveWindowSize == 0 || c.receiveWindow >= protocol.MaxByteCount {
+		return false
+	}
+	if c.hasWindowUpdate() {
+		return true
+	}
+	remaining := c.receiveWindow - c.highestReceived
+	pending := c.receiveWindowSize - (c.receiveWindow - c.bytesRead)
+	if remaining == 0 {
+		return pending > 0
+	}
+	// Paused readers can leave the other streams sharing less credit
+	// than the usual batch size. Replenish it when at least half
+	// can be returned, without issuing tiny updates before exhaustion.
+	return remaining <= c.receiveWindowSize/4 && pending >= 64<<10 && pending >= remaining
 }
 
 // TryAddBytesSent adds n bytes if sufficient connection-level send credit is available.
@@ -81,7 +105,8 @@ func (c *connectionFlowController) TryAddBytesSent(n protocol.ByteCount) bool {
 	return true
 }
 
-// AddBytesSentWithLimiter adds the limiter-approved portion of the available connection-level send credit.
+// AddBytesSentWithLimiter consumes up to n bytes of connection-level send credit.
+// A nil limiter permits the full available prefix. Only a limiter can set the returned bool.
 func (c *connectionFlowController) AddBytesSentWithLimiter(
 	n protocol.ByteCount,
 	limiter func(int) int,
@@ -93,10 +118,10 @@ func (c *connectionFlowController) AddBytesSentWithLimiter(
 		return 0, false
 	}
 	n = min(n, c.sendWindow-c.bytesSent)
-	added := min(
-		max(protocol.ByteCount(limiter(int(n))), 0),
-		n,
-	)
+	added := n
+	if limiter != nil {
+		added = min(max(protocol.ByteCount(limiter(int(n))), 0), n)
+	}
 	c.bytesSent += added
 	return added, added < n
 }
@@ -139,7 +164,27 @@ func (c *connectionFlowController) GetWindowUpdate(now monotime.Time) protocol.B
 	defer c.mutex.Unlock()
 
 	oldWindowSize := c.receiveWindowSize
-	offset := c.getWindowUpdate(now)
+	if !c.shouldQueueWindowUpdate() {
+		// Never use a peer's DATA_BLOCKED notification as proof of exhaustion.
+		// Return read credit first. Use the reserve only if none is available.
+		if c.windowReserve == 0 || c.highestReceived != c.receiveWindow ||
+			c.receiveWindow-c.bytesRead != c.receiveWindowSize {
+			return 0
+		}
+		delta := min(c.windowReserve, protocol.MaxByteCount-c.receiveWindow)
+		c.windowReserve = 0 // Don't repeat a denied request on subsequent polls.
+		if delta <= 0 || (c.allowWindowIncrease != nil && !c.allowWindowIncrease(delta)) {
+			return 0
+		}
+		c.receiveWindowSize += delta
+		c.maxReceiveWindowSize = c.receiveWindowSize
+	}
+	offset := c.advanceWindow(now)
+	if offset > protocol.MaxByteCount {
+		// MAX_DATA uses a QUIC varint even at a saturated window.
+		c.receiveWindow = protocol.MaxByteCount
+		offset = c.receiveWindow
+	}
 	if c.logger.Debug() && oldWindowSize < c.receiveWindowSize {
 		c.logger.Debugf("Increasing receive flow control window for the connection to %d kB", c.receiveWindowSize/(1<<10))
 	}

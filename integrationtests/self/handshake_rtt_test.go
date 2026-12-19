@@ -27,6 +27,7 @@ func testHandshakeRTTRetry(t *testing.T, doRetry bool) {
 	var addrVerified bool
 	rtts := testHandshakeMeasureHandshake(t,
 		func(net.Addr) bool { return doRetry },
+		getTLSClientConfig(),
 		getTLSConfig(),
 		getQuicConfig(&quic.Config{
 			GetConfigForClient: func(info *quic.ClientInfo) (*quic.Config, error) {
@@ -47,20 +48,23 @@ func testHandshakeRTTRetry(t *testing.T, doRetry bool) {
 }
 
 func TestHandshakeRTTHelloRetryRequest(t *testing.T) {
+	// Force a retry independent of Go's default set of initial key shares.
+	clientTLS := getTLSClientConfig()
+	clientTLS.CurvePreferences = []tls.CurveID{tls.CurveP384, tls.CurveP521}
 	tlsConf := getTLSConfig()
-	tlsConf.CurvePreferences = []tls.CurveID{tls.CurveP384}
+	tlsConf.CurvePreferences = []tls.CurveID{tls.CurveP521}
 	var helloRetryRequest bool
 	tlsConf.GetCertificate = func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
 		helloRetryRequest = info.HelloRetryRequest
 		return nil, nil
 	}
-	rtts := testHandshakeMeasureHandshake(t, nil, tlsConf, getQuicConfig(nil))
+	rtts := testHandshakeMeasureHandshake(t, nil, clientTLS, tlsConf, getQuicConfig(nil))
 	require.True(t, helloRetryRequest)
 	require.GreaterOrEqual(t, rtts, float64(2))
 	require.Less(t, rtts, float64(2.1))
 }
 
-func testHandshakeMeasureHandshake(t *testing.T, verifySourceAddress func(net.Addr) bool, tlsConf *tls.Config, quicConf *quic.Config) float64 {
+func testHandshakeMeasureHandshake(t *testing.T, verifySourceAddress func(net.Addr) bool, clientTLS, tlsConf *tls.Config, quicConf *quic.Config) float64 {
 	var rtts float64
 	synctest.Test(t, func(t *testing.T) {
 		const rtt = 100 * time.Millisecond
@@ -86,7 +90,7 @@ func testHandshakeMeasureHandshake(t *testing.T, verifySourceAddress func(net.Ad
 			ctx,
 			clientPacketConn,
 			serverPacketConn.LocalAddr(),
-			getTLSClientConfig(),
+			clientTLS,
 			clientConfig,
 		)
 		require.NoError(t, err)

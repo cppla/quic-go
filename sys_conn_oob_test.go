@@ -3,8 +3,11 @@
 package quic
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -17,6 +20,71 @@ import (
 )
 
 func isIPv4(ip net.IP) bool { return ip.To4() != nil }
+
+func TestReadPacketAfterTimeout(t *testing.T) {
+	server := newUDPConnLocalhost(t)
+	c, err := newConn(server, true, false)
+	require.NoError(t, err)
+	client, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	require.NoError(t, err)
+	defer client.Close()
+	for i := range 3 {
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(-time.Second)))
+		_, err := c.ReadPacket()
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.NoError(t, server.SetReadDeadline(time.Now().Add(time.Second)))
+		msg := []byte{byte(i), 1, 2, 3}
+		_, err = client.Write(msg)
+		require.NoError(t, err)
+		p, err := c.ReadPacket()
+		require.NoError(t, err)
+		require.Equal(t, msg, p.data, "returned stale batch contents after a timeout")
+		require.Equal(t, client.LocalAddr().String(), p.remoteAddr.String())
+		p.buffer.Release()
+	}
+}
+
+func BenchmarkReadPacketLoopback(b *testing.B) {
+	server := newUDPConnLocalhost(b)
+	c, err := newConn(server, true, false)
+	require.NoError(b, err)
+	client, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	require.NoError(b, err)
+	defer client.Close()
+	msg := make([]byte, 1200)
+	b.ReportAllocs()
+	for b.Loop() {
+		msg[0]++
+		if _, err := client.Write(msg); err != nil {
+			b.Fatal(err)
+		}
+		p, err := c.ReadPacket()
+		if err != nil || !bytes.Equal(p.data, msg) {
+			b.Fatalf("bad packet: %v", err)
+		}
+		p.buffer.Release()
+	}
+}
+
+func BenchmarkWritePacketLoopback(b *testing.B) {
+	peer := newUDPConnLocalhost(b)
+	addr := peer.LocalAddr()
+	sender, err := newConn(newUDPConnLocalhost(b), true, false)
+	require.NoError(b, err)
+	require.NoError(b, peer.SetReadDeadline(time.Now().Add(time.Minute)))
+	msg, recv := make([]byte, 1200), make([]byte, 1201)
+	b.ReportAllocs()
+	for b.Loop() {
+		msg[0]++
+		if n, err := sender.WritePacket(msg, addr, nil, 0, protocol.ECNUnsupported); err != nil || n != len(msg) {
+			b.Fatalf("sent %d bytes: %v", n, err)
+		}
+		n, _, err := peer.ReadFromUDPAddrPort(recv)
+		if err != nil || !bytes.Equal(recv[:n], msg) {
+			b.Fatalf("bad packet: %v", err)
+		}
+	}
+}
 
 func runSysConnServer(t *testing.T, network string, addr *net.UDPAddr) (*net.UDPAddr, <-chan receivedPacket) {
 	t.Helper()
@@ -272,9 +340,52 @@ func (c *oobRecordingConn) WriteMsgUDP(b, oob []byte, addr *net.UDPAddr) (n, oob
 	return c.UDPConn.WriteMsgUDP(b, oob, addr)
 }
 
+func TestWritePacketNativeAndWrapped(t *testing.T) {
+	for _, tc := range []struct {
+		network string
+		ip      net.IP
+	}{
+		{"udp4", net.IPv4(127, 0, 0, 1)},
+		{"udp6", net.IPv6loopback},
+	} {
+		t.Run(tc.network, func(t *testing.T) {
+			addr, packets := runSysConnServer(t, tc.network, &net.UDPAddr{IP: tc.ip})
+			socket, err := net.ListenUDP(tc.network, &net.UDPAddr{IP: tc.ip})
+			require.NoError(t, err)
+			defer socket.Close()
+			wrapped := &oobRecordingConn{UDPConn: socket}
+			for i, pc := range []OOBCapablePacketConn{socket, wrapped} {
+				c, err := newConn(pc, true, false)
+				require.NoError(t, err)
+				ecn := protocol.ECNUnsupported
+				if c.capabilities().ECN {
+					ecn = protocol.ECT0
+				}
+				data := []byte{byte(i), 1, 2, 3}
+				n, err := c.WritePacket(data, addr, nil, 0, ecn)
+				require.NoError(t, err)
+				require.Equal(t, len(data), n)
+				select {
+				case pkt := <-packets:
+					require.Equal(t, data, pkt.data)
+					require.Equal(t, socket.LocalAddr().String(), pkt.remoteAddr.String())
+					if ecn != protocol.ECNUnsupported {
+						require.Equal(t, ecn, pkt.ecn)
+					}
+					pkt.buffer.Release()
+				case <-time.After(time.Second):
+					t.Fatal("packet did not arrive")
+				}
+			}
+			require.Len(t, wrapped.oobs, 1)
+		})
+	}
+}
+
 type mockBatchConn struct {
-	t          *testing.T
-	numMsgRead int
+	t            *testing.T
+	numMsgRead   int
+	emptyBatches int
 
 	callCounter int
 }
@@ -283,6 +394,10 @@ var _ batchConn = &mockBatchConn{}
 
 func (c *mockBatchConn) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
 	require.Len(c.t, ms, batchSize)
+	if c.callCounter < c.emptyBatches {
+		c.callCounter++
+		return 0, nil
+	}
 	for i := 0; i < c.numMsgRead; i++ {
 		require.Len(c.t, ms[i].Buffers, 1)
 		require.Len(c.t, ms[i].Buffers[0], protocol.MaxPacketBufferSize)
@@ -308,6 +423,33 @@ func TestReadsMultipleMessagesInOneBatch(t *testing.T) {
 		require.Equal(t, fmt.Sprintf("message %d", i), string(p.data))
 	}
 	require.Equal(t, 2, bc.callCounter)
+}
+
+func TestReadPacketRetriesEmptyBatch(t *testing.T) {
+	c, err := newConn(newUDPConnLocalhost(t), true, false)
+	require.NoError(t, err)
+	bc := &mockBatchConn{t: t, numMsgRead: 1, emptyBatches: 1}
+	c.batchConn = bc
+	p, err := c.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, "message 1", string(p.data))
+	require.Equal(t, 2, bc.callCounter)
+	p.buffer.Release()
+}
+
+func TestReadPacketStopsRetryingEmptyBatches(t *testing.T) {
+	c, err := newConn(newUDPConnLocalhost(t), true, false)
+	require.NoError(t, err)
+	bc := &mockBatchConn{t: t, numMsgRead: 1, emptyBatches: maxConsecutiveEmptyBatches}
+	c.batchConn = bc
+	_, err = c.ReadPacket()
+	require.ErrorIs(t, err, io.ErrNoProgress)
+	require.Equal(t, maxConsecutiveEmptyBatches, bc.callCounter)
+
+	p, err := c.ReadPacket()
+	require.NoError(t, err)
+	require.Equal(t, fmt.Sprintf("message %d", maxConsecutiveEmptyBatches), string(p.data))
+	p.buffer.Release()
 }
 
 func TestNewConnWithoutNetConn(t *testing.T) {

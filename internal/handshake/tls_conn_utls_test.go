@@ -104,6 +104,53 @@ var (
 	chromeTestServerTP = []byte{0x00, 0x00, 0x0f, 0x00, 0x01, 0x01, 0x20}
 )
 
+func TestChromeQUICTransportParameterOwnership(t *testing.T) {
+	for _, want := range [][]byte{
+		{},
+		// Includes a non-minimal varint for both the ID and length of
+		// initial_source_connection_id. A re-encoding would change this.
+		{0x1b, 0x02, 0xca, 0xfe, 0x40, 0x0f, 0x40, 0x02, 0x12, 0x34, 0x04, 0x02, 0x44, 0x00},
+	} {
+		t.Run(fmt.Sprintf("len=%d", len(want)), func(t *testing.T) {
+			clientConf := &tls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}
+			client, err := newUTLSQUICClient(clientConf, nil)
+			require.NoError(t, err)
+			defer client.Close()
+			client.SetTransportParameters(chromeTestClientTP)
+			params := bytes.Clone(want)
+			client.SetTransportParameters(params)
+			clear(params)
+			require.NoError(t, client.Start(t.Context()))
+			var data []byte
+			for {
+				ev := client.NextEvent()
+				if ev.Kind == tls.QUICNoEvent {
+					break
+				}
+				require.NoError(t, ev.Err)
+				if ev.Kind == tls.QUICWriteData && ev.Level == tls.QUICEncryptionLevelInitial {
+					data = append(data, ev.Data...)
+				}
+			}
+			hellos := parseChromeHellos(t, data)
+			require.Len(t, hellos, 1)
+			require.Contains(t, hellos[0].extensions, uint16(57))
+			require.Equal(t, want, hellos[0].extensions[57])
+		})
+	}
+}
+
+func BenchmarkChromeTransportParameters(b *testing.B) {
+	clientConf := &tls.Config{ServerName: "localhost", NextProtos: []string{"h3"}}
+	client, err := newUTLSQUICClient(clientConf, nil)
+	require.NoError(b, err)
+	defer client.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		client.SetTransportParameters(chromeTestClientTP)
+	}
+}
+
 type chromeHandshakeResult struct {
 	client, server             tls.ConnectionState
 	hellos                     []chromeHello

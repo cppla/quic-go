@@ -22,8 +22,6 @@ import (
 	"github.com/quic-go/qpack"
 )
 
-const bodyCopyBufferSize = 8 * 1024
-
 type requestWriter struct {
 	mutex     sync.Mutex
 	encoder   *qpack.Encoder

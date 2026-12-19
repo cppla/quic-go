@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -20,14 +19,9 @@ import (
 
 func TestNATRebinding(t *testing.T) {
 	tr, tracer := newPacketTracer()
-	tlsConf := getTLSConfig()
-	f, err := os.Create("keylog.txt")
-	require.NoError(t, err)
-	defer f.Close()
-	tlsConf.KeyLogWriter = f
 	server, err := quic.Listen(
 		newUDPConnLocalhost(t),
-		tlsConf,
+		getTLSConfig(),
 		getQuicConfig(&quic.Config{
 			Tracer: func(ctx context.Context, isClient bool, connID quic.ConnectionID) qlogwriter.Trace { return tracer },
 		}),

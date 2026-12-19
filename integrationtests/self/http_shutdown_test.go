@@ -196,17 +196,19 @@ func TestGracefulShutdownLongLivedRequest(t *testing.T) {
 	delay := scaleDuration(25 * time.Millisecond)
 	errChan := make(chan error, 1)
 	requestChan := make(chan time.Duration, 1)
+	shutdownStarted := make(chan time.Time, 1)
 
 	var server *http3.Server
 	mux := http.NewServeMux()
 	port := startHTTPServer(t, mux, func(s *http3.Server) { server = s })
 	mux.HandleFunc("/shutdown", func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 
 		// The request simulated here takes longer than the server's graceful shutdown period.
 		// We expect it to be terminated once the server shuts down.
+		start := time.Now()
+		shutdownStarted <- start
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), delay)
 			defer cancel()
@@ -222,7 +224,6 @@ func TestGracefulShutdownLongLivedRequest(t *testing.T) {
 		}
 	})
 
-	start := time.Now()
 	resp, err := newHTTP3Client(t).Get(fmt.Sprintf("https://localhost:%d/shutdown", port))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
@@ -230,7 +231,9 @@ func TestGracefulShutdownLongLivedRequest(t *testing.T) {
 	var h3Err *http3.Error
 	require.ErrorAs(t, err, &h3Err)
 	require.Equal(t, http3.ErrCodeNoError, h3Err.ErrorCode)
-	took := time.Since(start)
+	// Exclude DNS, the initial QUIC handshake and response headers from
+	// the shutdown deadline measurement.
+	took := time.Since(<-shutdownStarted)
 	require.InDelta(t, delay.Seconds(), took.Seconds(), (delay / 2).Seconds())
 
 	// make sure that shutdown returned due to context deadline
@@ -384,8 +387,14 @@ func testHTTP3ListenerClosing(t *testing.T, graceful, useApplicationListener boo
 		w.WriteHeader(http.StatusOK)
 	})
 	handlerChan := make(chan struct{})
+	handlerStarted := make(chan struct{})
 	mux.HandleFunc("/long", func(w http.ResponseWriter, r *http.Request) {
-		<-handlerChan
+		close(handlerStarted)
+		select {
+		case <-handlerChan:
+		case <-r.Context().Done():
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -438,7 +447,13 @@ func testHTTP3ListenerClosing(t *testing.T, graceful, useApplicationListener boo
 			defer cancel()
 			longReqChan <- dial(t, ctx, u)
 		}()
-		time.Sleep(scaleDuration(10 * time.Millisecond))
+		select {
+		case <-handlerStarted:
+		case err := <-longReqChan:
+			t.Fatalf("long request failed before reaching the handler: %v", err)
+		case <-time.After(time.Second):
+			t.Fatal("long request did not reach the handler")
+		}
 
 		go func() { shutdownChan <- server.Shutdown(context.Background()) }()
 	} else {

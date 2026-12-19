@@ -10,6 +10,7 @@ import (
 	"github.com/apernet/quic-go/internal/monotime"
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/wire"
+	"github.com/apernet/quic-go/quicvarint"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -81,7 +82,7 @@ func TestFramerStreamControlFrames(t *testing.T) {
 	require.Equal(t, ping.Length(protocol.Version1)+mdf1.Length(protocol.Version1)+mdf2.Length(protocol.Version1), l)
 }
 
-// If there are less than 25 bytes left, no more stream-related control frames are enqueued.
+// Reserve room for the largest stream control frame before asking a stream to dequeue one.
 // This avoids dequeueing a frame from the stream that would be too large to fit into the packet.
 func TestFramerStreamControlFramesSizing(t *testing.T) {
 	mdf1 := &wire.MaxStreamDataFrame{MaximumStreamData: 1337}
@@ -94,6 +95,35 @@ func TestFramerStreamControlFramesSizing(t *testing.T) {
 	require.Equal(t, protocol.ByteCount(len(frames))*mdf1.Length(protocol.Version1), l)
 	require.Greater(t, l, protocol.ByteCount(100-maxStreamControlFrameSize))
 	require.LessOrEqual(t, l, protocol.ByteCount(100))
+}
+
+func TestFramerResetStreamAtControlFrameSizing(t *testing.T) {
+	reset := &wire.ResetStreamFrame{
+		StreamID:     protocol.MaxStreamID,
+		ErrorCode:    quicvarint.Max,
+		FinalSize:    protocol.MaxByteCount,
+		ReliableSize: protocol.MaxByteCount,
+	}
+	encoded, err := reset.Append(nil, protocol.Version1)
+	require.NoError(t, err)
+	size := protocol.ByteCount(len(encoded))
+	require.Equal(t, size, reset.Length(protocol.Version1))
+
+	fr := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
+	str := NewMockStreamControlFrameGetter(gomock.NewController(t))
+	fr.AddStreamWithControlFrames(reset.StreamID, str)
+	now := monotime.Now()
+	str.EXPECT().getControlFrame(now).Return(ackhandler.Frame{Frame: reset}, true, false)
+	frames, _, n := fr.Append(nil, nil, size-1, now, protocol.Version1)
+	require.LessOrEqual(t, n, size-1)
+	require.Empty(t, frames)
+	require.True(t, fr.HasData())
+
+	frames, _, n = fr.Append(nil, nil, size, now, protocol.Version1)
+	require.Len(t, frames, 1)
+	require.Equal(t, reset, frames[0].Frame)
+	require.Equal(t, size, n)
+	require.False(t, fr.HasData())
 }
 
 func TestFramerStreamDataBlocked(t *testing.T) {
@@ -522,7 +552,7 @@ func TestFramerAlternatesIncrementalAndNonIncrementalStreams(t *testing.T) {
 	require.False(t, framer.HasData())
 }
 
-func TestFramerRequeuesRetransmissionAfterPriorityChange(t *testing.T) {
+func TestFramerSendsPromotedRetransmissionImmediately(t *testing.T) {
 	const streamID = protocol.StreamID(4)
 	urgency := int8(3)
 	str := NewMockStreamFrameGetter(gomock.NewController(t))
@@ -530,17 +560,14 @@ func TestFramerRequeuesRetransmissionAfterPriorityChange(t *testing.T) {
 		return urgency, true, 0
 	}).AnyTimes()
 	str.EXPECT().popRetransmissionFrame(gomock.Any(), protocol.Version1).Return(
-		ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: streamID}}, false,
+		ackhandler.StreamFrame{Frame: &wire.StreamFrame{StreamID: streamID, Fin: true}}, false,
 	)
 
 	framer := newFramer(newConnectionFlowController(0, 0, nil, nil, nil))
 	framer.AddStreamWithRetransmission(streamID, str)
 	urgency = 2
+	// The new bucket has already been visited. No second wakeup is guaranteed.
 	_, frames, _ := framer.Append(nil, nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
-	require.Empty(t, frames)
-	require.True(t, framer.HasData())
-
-	_, frames, _ = framer.Append(nil, nil, protocol.MaxByteCount, monotime.Now(), protocol.Version1)
 	require.Len(t, frames, 1)
 	require.Equal(t, streamID, frames[0].Frame.StreamID)
 	require.False(t, framer.HasData())

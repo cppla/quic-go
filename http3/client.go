@@ -69,7 +69,7 @@ type ClientConn struct {
 	// However, if the user explicitly requested gzip it is not automatically uncompressed.
 	disableCompression bool
 
-	streamMx     sync.Mutex
+	drainOnce    sync.Once
 	maxStreamID  quic.StreamID // set once a GOAWAY frame is received
 	goAwayCtx    context.Context
 	goAwayCancel context.CancelFunc
@@ -167,14 +167,15 @@ func (c *ClientConn) openRequestStream(
 		return nil, maybeReplaceError(err)
 	}
 
-	// Check again in case GOAWAY raced with OpenStreamSync.
+	// Register before the last GOAWAY check so a concurrent shutdown
+	// either sees this stream or makes us decline it before sending.
+	hstr := c.rawConn.TrackStream(str)
 	if c.goAwayCtx.Err() != nil {
-		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
-		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		hstr.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		hstr.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		return nil, errGoAway
 	}
 
-	hstr := c.rawConn.TrackStream(str)
 	rsp := &http.Response{}
 	trace := httptrace.ContextClientTrace(ctx)
 	return newRequestStream(
@@ -227,47 +228,103 @@ func (c *ClientConn) handleControlStream(str *quic.ReceiveStream, fp *frameParse
 			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
 			return
 		}
-		c.streamMx.Lock()
 		// the server is not allowed to increase the Stream ID in subsequent GOAWAY frames
 		if c.maxStreamID != invalidStreamID && goaway.StreamID > c.maxStreamID {
-			c.streamMx.Unlock()
 			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeIDError), "")
 			return
 		}
 		c.maxStreamID = goaway.StreamID
-		c.goAwayCancel()
-		c.streamMx.Unlock()
-
-		hasActiveStreams := c.rawConn.hasActiveStreams()
-		// immediately close the connection if there are currently no active requests
-		if !hasActiveStreams {
-			c.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+		if c.retire() {
 			return
 		}
 	}
 }
 
-func (c *ClientConn) onStreamsEmpty() {
-	c.streamMx.Lock()
-	defer c.streamMx.Unlock()
+func (c *ClientConn) hasActiveStreams() bool { return c.rawConn.hasActiveStreams() }
 
-	// The server is performing a graceful shutdown.
-	if c.maxStreamID != invalidStreamID {
-		c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+// retire stops new opens. It is called for GOAWAY and after the transport
+// has evicted a connection and the last RoundTrip has returned.
+func (c *ClientConn) retire() bool {
+	c.goAwayCancel()
+	if c.hasActiveStreams() {
+		return false
 	}
+	c.onStreamsEmpty()
+	return true
 }
 
-// RoundTrip executes a request and returns a response
+func (c *ClientConn) onStreamsEmpty() {
+	if c.goAwayCtx.Err() == nil || c.conn.Context().Err() != nil {
+		return
+	}
+	// An upload can finish after the response. At this point Close might
+	// not even have queued its FIN yet. Never wait on the stream lock.
+	c.drainOnce.Do(func() {
+		go func() {
+			select {
+			case <-c.conn.OutgoingBidirectionalStreamsDone():
+			case <-c.conn.Context().Done():
+				return
+			case <-time.After(c.conn.Config().MaxIdleTimeout):
+				// Bound cleanup even if the peer never finishes a reset.
+			}
+			c.conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+		}()
+	})
+}
+
+// RoundTrip executes a request and returns a response.
 func (c *ClientConn) RoundTrip(req *http.Request) (*http.Response, error) {
 	rsp, err := c.roundTrip(req)
-	if err != nil && req.Context().Err() != nil {
-		// if the context was canceled, return the context cancellation error
-		err = req.Context().Err()
+	if _, ok := err.(*errConnUnusable); ok {
+		// Direct callers do not have a transport to retry the unused body.
+		closeRequestBody(req)
 	}
 	return rsp, err
 }
 
-func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
+func closeRequestBody(req *http.Request) {
+	if req.Body != nil {
+		req.Body.Close()
+	}
+}
+
+// waitFor waits for the handshake or the server's SETTINGS before opening a request stream.
+func (c *ClientConn) waitFor(ctx context.Context, ready <-chan struct{}) error {
+	// On an established connection, let openRequestStream report a closed connection
+	// so the Transport can retry the request.
+	select {
+	case <-ready:
+		return nil
+	default:
+	}
+
+	connCtx := c.conn.Context()
+	select {
+	case <-ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-connCtx.Done():
+		return context.Cause(connCtx)
+	}
+}
+
+// roundTrip takes ownership of the request body unless opening a stream
+// failed with errConnUnusable. The Transport can reuse that untouched body.
+func (c *ClientConn) roundTrip(req *http.Request) (rsp *http.Response, err error) {
+	opened := false
+	defer func() {
+		if err != nil && req.Context().Err() != nil {
+			err = req.Context().Err()
+		}
+		if !opened {
+			if _, unused := err.(*errConnUnusable); !unused {
+				closeRequestBody(req)
+			}
+		}
+	}()
+
 	// Immediately send out this request, if this is a 0-RTT request.
 	switch req.Method {
 	case MethodGet0RTT:
@@ -281,23 +338,16 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		req = &reqCopy
 		req.Method = http.MethodHead
 	default:
-		// wait for the handshake to complete
-		select {
-		case <-c.conn.HandshakeComplete():
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
+		if err := c.waitFor(req.Context(), c.conn.HandshakeComplete()); err != nil {
+			return nil, err
 		}
 	}
 
 	// It is only possible to send an Extended CONNECT request once the SETTINGS were received.
 	// See section 3 of RFC 8441.
 	if isExtendedConnectRequest(req) {
-		connCtx := c.conn.Context()
-		// wait for the server's SETTINGS frame to arrive
-		select {
-		case <-c.rawConn.ReceivedSettings():
-		case <-connCtx.Done():
-			return nil, context.Cause(connCtx)
+		if err := c.waitFor(req.Context(), c.rawConn.ReceivedSettings()); err != nil {
+			return nil, err
 		}
 		if !c.rawConn.Settings().EnableExtendedConnect {
 			return nil, errors.New("http3: server didn't enable Extended CONNECT")
@@ -316,22 +366,35 @@ func (c *ClientConn) roundTrip(req *http.Request) (*http.Response, error) {
 		return nil, &errConnUnusable{e: err}
 	}
 
-	// Request Cancellation:
-	// This go routine keeps running even after RoundTripOpt() returns.
-	// It is shut down when the application is done processing the body.
+	// The response can finish before the upload. Keep honoring cancellation
+	// until both directions are done, without aborting a half-closed stream.
+	ctx := req.Context()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		select {
-		case <-req.Context().Done():
+		case <-ctx.Done():
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		case <-reqDone:
+			if ctx.Done() != nil && str.Context().Err() == nil {
+				select {
+				case <-ctx.Done():
+					str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+				case <-str.Context().Done():
+				}
+			}
+		case <-c.conn.Context().Done():
 		}
 	}()
 
-	rsp, err := c.doRequest(req, str)
-	if err != nil { // if any error occurred
+	opened = true
+	rsp, err = c.doRequest(req, str)
+	if err != nil {
+		// No response was returned to the caller. Stop both directions,
+		// even if the upload is waiting for data from the application.
+		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+		str.CancelRead(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		close(reqDone)
 		<-done
 		return nil, err
@@ -377,38 +440,139 @@ func (c *ClientConn) RemoteAddr() net.Addr {
 type cancelingReader struct {
 	r   io.Reader
 	str *RequestStream
+	eof bool
 }
 
 func (r *cancelingReader) Read(b []byte) (int, error) {
 	n, err := r.r.Read(b)
-	if err != nil && err != io.EOF {
+	if err == io.EOF {
+		r.eof = true
+	} else if err != nil {
 		r.str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 	}
 	return n, err
 }
 
+const (
+	bodyCopyBufferSize = 8 << 10
+	bulkBodyBufferSize = 32 << 10
+	bulkBodyThreshold  = 128 << 10
+)
+
+var (
+	bodyBuffers     = sync.Pool{New: func() any { return new([bodyCopyBufferSize]byte) }}
+	bulkBodyBuffers = sync.Pool{New: func() any { return new([bulkBodyBufferSize]byte) }}
+)
+
+// DATA has a one-byte type and a length of at most four bytes for the
+// request buffers below. Keep both arrays in their original size classes.
+const bodyFramePrefix = 5
+
+func copyBodyBuffer(dst io.Writer, src io.Reader, buf []byte) (int64, error) {
+	s, ok := dst.(*RequestStream)
+	if !ok || !s.sentRequest {
+		return io.CopyBuffer(dst, src, buf)
+	}
+	var written int64
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			// Only move small payloads. A full read retains the original
+			// slice and never splits into a second, tiny DATA frame.
+			var nw int
+			var err error
+			if n <= 4096 && len(buf)-n >= bodyFramePrefix {
+				copy(buf[bodyFramePrefix:], buf[:n])
+				nw, err = s.str.writeDataFrame(buf[:bodyFramePrefix+n], bodyFramePrefix)
+			} else {
+				nw, err = s.str.Write(buf[:n])
+				if nw != n && err == nil {
+					err = io.ErrShortWrite
+				}
+			}
+			written += int64(nw)
+			if err != nil {
+				return written, err
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				readErr = nil
+			}
+			return written, readErr
+		}
+	}
+}
+
+func copySmallBody(dst io.Writer, src io.Reader) (int64, error) {
+	buf := bodyBuffers.Get().(*[bodyCopyBufferSize]byte)
+	n, err := copyBodyBuffer(dst, src, buf[:])
+	clear(buf[:])
+	bodyBuffers.Put(buf)
+	return n, err
+}
+
+func copyBulkBody(dst io.Writer, src io.Reader) (int64, error) {
+	buf := bulkBodyBuffers.Get().(*[bulkBodyBufferSize]byte)
+	n, err := copyBodyBuffer(dst, src, buf[:])
+	clear(buf[:])
+	bulkBodyBuffers.Put(buf)
+	return n, err
+}
+
+// Don't reserve a large buffer for each idle CONNECT. Once an unknown-length
+// body has carried enough data, send larger DATA frames with fewer writes.
+func copyRequestBody(dst io.Writer, src *cancelingReader, contentLength int64) (int64, error) {
+	if contentLength >= 0 {
+		limited := io.LimitReader(src, contentLength)
+		if contentLength >= bulkBodyThreshold {
+			return copyBulkBody(dst, limited)
+		}
+		return copySmallBody(dst, limited)
+	}
+
+	n, err := copySmallBody(dst, io.LimitReader(src, bulkBodyThreshold))
+	// A reader can return the last bytes together with EOF, even exactly
+	// at the boundary. In that case it must not be read again.
+	if err != nil || n < bulkBodyThreshold || src.eof {
+		return n, err
+	}
+	m, err := copyBulkBody(dst, src)
+	return n + m, err
+}
+
 func (c *ClientConn) sendRequestBody(str *RequestStream, body io.ReadCloser, contentLength int64) error {
-	defer body.Close()
-	buf := make([]byte, bodyCopyBufferSize)
+	// CancelWrite unblocks stream writes, but only closing the body can
+	// interrupt a blocked Read. Exactly one path owns the Close call.
+	stop := context.AfterFunc(str.Context(), func() { body.Close() })
+	defer func() {
+		if stop() {
+			body.Close()
+		}
+	}()
 	sr := &cancelingReader{str: str, r: body}
-	if contentLength == -1 {
-		_, err := io.CopyBuffer(str, sr, buf)
+	n, err := copyRequestBody(str, sr, contentLength)
+	if err != nil || contentLength < 0 {
 		return err
 	}
 
-	// make sure we don't send more bytes than the content length
-	n, err := io.CopyBuffer(str, io.LimitReader(sr, contentLength), buf)
-	if err != nil {
-		return err
+	// Only probe if we reached the limit without observing EOF. Once a
+	// read returns extra bytes, draining the rest can block on a live pipe.
+	if n == contentLength && !sr.eof {
+		buf := bodyBuffers.Get().(*[bodyCopyBufferSize]byte)
+		extra, err := io.ReadAtLeast(sr, buf[:], 1)
+		clear(buf[:])
+		bodyBuffers.Put(buf)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		n += int64(extra)
 	}
-	var extra int64
-	extra, err = io.CopyBuffer(io.Discard, sr, buf)
-	n += extra
-	if n > contentLength {
+	if n != contentLength {
 		str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
 		return fmt.Errorf("http: ContentLength=%d with Body length %d", contentLength, n)
 	}
-	return err
+	return nil
 }
 
 func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Response, error) {
@@ -418,6 +582,13 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 		traceWroteRequest(trace, err)
 		if c.logger != nil {
 			c.logger.Debug("error writing request", "error", err)
+		}
+		closeRequestBody(req)
+		// Only a peer that stopped reading may still send an early
+		// response (for example, rejecting a large upload). Local header
+		// errors have not opened a request at the server.
+		if e, ok := errors.AsType[*quic.StreamError](err); !ok || !e.Remote {
+			return nil, err
 		}
 		sendingReqFailed = true
 	}

@@ -41,32 +41,37 @@ func newBody(str *Stream, contentLength int64) *body {
 
 func (r *body) StreamID() quic.StreamID { return r.str.StreamID() }
 
-func (r *body) checkContentLengthViolation() error {
-	if !r.hasContentLength {
+func (r *body) checkContentLengthViolation(eof bool) error {
+	var err error
+	switch {
+	case r.remainingContentLength < 0 || r.remainingContentLength == 0 && r.str.hasMoreData():
+		err = errTooMuchData
+	case r.remainingContentLength > 0 && (eof || r.violatedContentLength):
+		// FIN at a DATA boundary can still truncate the message. Keep
+		// returning the same error without reading from the reset stream.
+		err = io.ErrUnexpectedEOF
+	default:
 		return nil
 	}
-	if r.remainingContentLength < 0 || r.remainingContentLength == 0 && r.str.hasMoreData() {
-		if !r.violatedContentLength {
-			r.str.CancelRead(quic.StreamErrorCode(ErrCodeMessageError))
-			r.str.CancelWrite(quic.StreamErrorCode(ErrCodeMessageError))
-			r.violatedContentLength = true
-		}
-		return errTooMuchData
+	if !r.violatedContentLength {
+		r.str.CancelRead(quic.StreamErrorCode(ErrCodeMessageError))
+		r.str.CancelWrite(quic.StreamErrorCode(ErrCodeMessageError))
+		r.violatedContentLength = true
 	}
-	return nil
+	return err
 }
 
 func (r *body) Read(b []byte) (int, error) {
-	if err := r.checkContentLengthViolation(); err != nil {
+	if !r.hasContentLength {
+		return r.str.Read(b)
+	}
+	if err := r.checkContentLengthViolation(false); err != nil {
 		return 0, err
 	}
-	if r.hasContentLength {
-		b = b[:min(int64(len(b)), r.remainingContentLength)]
-	}
-	n, err := r.str.Read(b)
+	n, err := r.str.Read(b[:min(int64(len(b)), r.remainingContentLength)])
 	r.remainingContentLength -= int64(n)
-	if err := r.checkContentLengthViolation(); err != nil {
-		return n, err
+	if lengthErr := r.checkContentLengthViolation(err == io.EOF); lengthErr != nil {
+		return n, lengthErr
 	}
 	return n, err
 }

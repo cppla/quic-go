@@ -593,12 +593,16 @@ func TestHTTPServerIdleTimeout(t *testing.T) {
 	idleTimeout := scaleDuration(10 * time.Millisecond)
 	port := startHTTPServer(t, mux, func(s *http3.Server) { s.IdleTimeout = idleTimeout })
 
-	connChan := make(chan *quic.Conn, 1)
+	// The transport may redial before Get returns. Observe the last successful
+	// dial without blocking a retry on the previous connection.
+	var lastConn atomic.Pointer[quic.Conn]
 	tr := &http3.Transport{
 		TLSClientConfig: getTLSClientConfigWithoutServerName(),
 		Dial: func(ctx context.Context, addr string, tlsCfg *tls.Config, cfg *quic.Config) (*quic.Conn, error) {
 			conn, err := quic.DialAddrEarly(ctx, addr, tlsCfg, cfg)
-			connChan <- conn
+			if err == nil {
+				lastConn.Store(conn)
+			}
 			return conn, err
 		},
 	}
@@ -612,12 +616,8 @@ func TestHTTPServerIdleTimeout(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 
-	var conn *quic.Conn
-	select {
-	case conn = <-connChan:
-	case <-time.After(time.Second):
-		t.Fatal("connection was not opened")
-	}
+	conn := lastConn.Load()
+	require.NotNil(t, conn)
 
 	select {
 	case <-time.After(3 * idleTimeout):
@@ -757,31 +757,43 @@ func TestHTTPDeadlines(t *testing.T) {
 	})
 
 	t.Run("write deadline", func(t *testing.T) {
-		errChan := make(chan error, 1)
+		// Hold back reads so the deadline interrupts a single DATA frame.
+		// An unbounded copy can instead time out between complete frames.
+		cl := newHTTP3Client(t, func(tr *http3.Transport) {
+			tr.QUICConfig.InitialStreamReceiveWindow = 16 << 10
+			tr.QUICConfig.MaxStreamReceiveWindow = 16 << 10
+		})
+		payload := bytes.Repeat([]byte("a"), 64<<10)
+		type result struct {
+			n   int
+			err error
+		}
+		written := make(chan result, 1)
 		mux.HandleFunc("/write-deadline", func(w http.ResponseWriter, r *http.Request) {
 			rc := http.NewResponseController(w)
 			require.NoError(t, rc.SetWriteDeadline(time.Now().Add(deadlineDelay)))
-
-			_, err := io.Copy(w, neverEnding('a'))
-			errChan <- err
+			n, err := w.Write(payload)
+			written <- result{n, err}
 		})
 
 		expectedEnd := time.Now().Add(deadlineDelay)
-
 		resp, err := cl.Get(fmt.Sprintf("https://localhost:%d/write-deadline", port))
 		require.NoError(t, err)
+		defer resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 
-		body, err := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: 2 * deadlineDelay})
-		require.NoError(t, err)
-		require.Greater(t, time.Now(), expectedEnd)
-		require.Contains(t, string(body), "aa")
-
 		select {
-		case err := <-errChan:
-			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		case res := <-written:
+			require.ErrorIs(t, res.err, os.ErrDeadlineExceeded)
+			require.Greater(t, time.Now(), expectedEnd)
+			require.Positive(t, res.n)
+			require.Less(t, res.n, len(payload))
+			// FIN in a DATA payload must not look like a complete response.
+			body, err := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: 2 * deadlineDelay})
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			require.Equal(t, payload[:res.n], body)
 		case <-time.After(2 * deadlineDelay):
-			t.Fatal("handler was not called")
+			t.Fatal("handler did not report the write deadline")
 		}
 	})
 }

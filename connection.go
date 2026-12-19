@@ -552,6 +552,14 @@ func (c *Conn) preSetup() {
 		c.rttStats,
 		c.logger,
 	)
+	if c.config.reserveConnectionWindowIncrease {
+		// Keep both RTT auto-tuning and stream growth from spending the reserve.
+		fc := c.connFlowController
+		if fc.receiveWindowSize > 0 && fc.maxReceiveWindowSize > fc.receiveWindowSize {
+			fc.windowReserve = fc.maxReceiveWindowSize - fc.receiveWindowSize
+			fc.maxReceiveWindowSize = fc.receiveWindowSize
+		}
+	}
 	c.earlyConnReadyChan = make(chan struct{})
 	c.streamsMap = newStreamsMap(
 		c.ctx,

@@ -45,6 +45,12 @@ func (c *receiveFlowController) getWindowUpdate(now monotime.Time) protocol.Byte
 		return 0
 	}
 
+	return c.advanceWindow(now)
+}
+
+// advanceWindow advertises credit after the caller has decided an update
+// is due. The caller holds the receive mutex.
+func (c *receiveFlowController) advanceWindow(now monotime.Time) protocol.ByteCount {
 	c.maybeAdjustWindowSize(now)
 	c.receiveWindow = c.bytesRead + c.receiveWindowSize
 	return c.receiveWindow

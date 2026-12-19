@@ -165,11 +165,14 @@ type Config struct {
 	// If set to 0, then no keep alive is sent. Otherwise, the keep alive is sent on that period (or at most
 	// every half of MaxIdleTimeout, whichever is smaller).
 	KeepAlivePeriod time.Duration
-	// InitialPacketSize is the initial size (and the lower limit) for packets sent.
+	// InitialPacketSize is the initial maximum UDP payload size in bytes.
+	// With the default value of zero, a server starts with at most the UDP
+	// payload length of the datagram containing the Initial that creates the connection.
+	// An explicit size or the fixed size set by ChromeParrot overrides this cap.
 	// Under most circumstances, it is not necessary to manually set this value,
 	// since path MTU discovery quickly finds the path's MTU.
 	// If set too high, the path might not support packets of that size, leading to a timeout of the QUIC handshake.
-	// Values below 1200 are invalid.
+	// Nonzero values below 1200 are invalid.
 	InitialPacketSize uint16
 	// DisablePathMTUDiscovery disables Path MTU Discovery (RFC 8899).
 	// This allows the sending of QUIC packets that fully utilize the available MTU of the path.
@@ -204,8 +207,8 @@ type Config struct {
 	// Chrome does (see wire.marshalChrome), and applies Chrome's chaos
 	// protection to the Initial packets.
 	//
-	// Client side only; it has no effect on a listener. Because it pins the
-	// values above, settings that conflict with Chrome's are ignored.
+	// Only clients use the special handshake encoding. The configuration
+	// overrides above also apply to listeners.
 	ChromeParrot bool
 
 	// ChromeParrotSessionCache explicitly enables TLS 1.3 session resumption
@@ -216,6 +219,8 @@ type Config struct {
 	// client's TLS policy and profile. Config.Clone shares this cache. Listeners
 	// and clients without ChromeParrot ignore it. 0-RTT is never enabled.
 	ChromeParrotSessionCache utls.ClientSessionCache
+
+	reserveConnectionWindowIncrease bool
 }
 
 // ClientInfo contains information about an incoming connection attempt.

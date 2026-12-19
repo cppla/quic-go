@@ -109,14 +109,13 @@ func (c *streamFlowController) AddBytesRead(n protocol.ByteCount) (hasStreamWind
 	return
 }
 
-func (c *streamFlowController) Abandon() {
+// Abandon returns unread credit and reports whether MAX_DATA is due.
+func (c *streamFlowController) Abandon() bool {
 	c.mutex.Lock()
 	unread := c.highestReceived - c.bytesRead
 	c.bytesRead = c.highestReceived
 	c.mutex.Unlock()
-	if unread > 0 {
-		c.connection.AddBytesRead(unread)
-	}
+	return unread > 0 && c.connection.AddBytesRead(unread)
 }
 
 func (c *streamFlowController) UpdateSendWindow(offset protocol.ByteCount) (updated bool) {

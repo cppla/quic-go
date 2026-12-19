@@ -20,14 +20,15 @@ type outgoingStream interface {
 type outgoingStreamsMap[T outgoingStream] struct {
 	mutex sync.RWMutex
 
-	streamType protocol.StreamType
-	streams    map[protocol.StreamID]T
+	streamType  protocol.StreamType
+	blockedSent bool // was a STREAMS_BLOCKED sent for the current maxStream
+	streams     map[protocol.StreamID]T
 
 	openQueue []chan struct{}
 
-	nextStream  protocol.StreamID // stream ID of the stream returned by OpenStream(Sync)
-	maxStream   protocol.StreamID // the maximum stream ID we're allowed to open
-	blockedSent bool              // was a STREAMS_BLOCKED sent for the current maxStream
+	nextStream protocol.StreamID // stream ID of the stream returned by OpenStream(Sync)
+	maxStream  protocol.StreamID // the maximum stream ID we're allowed to open
+	drainDone  chan struct{}     // allocated only while waiting for stream completion
 
 	newStream            func(protocol.StreamID) T
 	queueStreamIDBlocked func(*wire.StreamsBlockedFrame)
@@ -183,7 +184,31 @@ func (m *outgoingStreamsMap[T]) DeleteStream(id protocol.StreamID) error {
 		}
 	}
 	delete(m.streams, id)
+	if m.drainDone != nil && len(m.streams) == 0 {
+		m.finishDrain()
+	}
 	return nil
+}
+
+// drain subscribes to the next transition to empty under the same lock as
+// DeleteStream. Stream completion includes ACKs for pending data and FIN.
+func (m *outgoingStreamsMap[T]) drain() <-chan struct{} {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+
+	if m.closeErr != nil || len(m.streams) == 0 {
+		return noPendingBidiStreams
+	}
+	if m.drainDone == nil {
+		m.drainDone = make(chan struct{})
+	}
+	return m.drainDone
+}
+
+// finishDrain is called with the map locked and a pending drain.
+func (m *outgoingStreamsMap[T]) finishDrain() {
+	close(m.drainDone)
+	m.drainDone = nil
 }
 
 func (m *outgoingStreamsMap[T]) SetMaxStream(id protocol.StreamID) {
@@ -250,4 +275,7 @@ func (m *outgoingStreamsMap[T]) CloseWithError(err error) {
 		}
 	}
 	m.openQueue = nil
+	if m.drainDone != nil {
+		m.finishDrain()
+	}
 }

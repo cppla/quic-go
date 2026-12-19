@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,6 +200,88 @@ func TestStreamTryWriteAll(t *testing.T) {
 		},
 		eventRecorder.Events(qlog.FrameCreated{}),
 	)
+}
+
+// Once a DATA header has been accepted, TryWriteAll must not insert its
+// own DATA frame before the corresponding payload.
+func TestStreamTryWriteAllDuringWrite(t *testing.T) {
+	qstr := NewMockDatagramStream(gomock.NewController(t))
+	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
+	header, release := make(chan struct{}), make(chan struct{})
+	var wire bytes.Buffer
+	qstr.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+		first := wire.Len() == 0
+		n, err := wire.Write(p)
+		if first {
+			close(header)
+			<-release
+		}
+		return n, err
+	}).AnyTimes()
+	qstr.EXPECT().TryWriteAll(gomock.Any()).DoAndReturn(func(p []byte) error { _, err := wire.Write(p); return err }).AnyTimes()
+	s := newStream(qstr, nil, nil, nil, nil)
+	done := make(chan error, 1)
+	go func() { _, err := s.Write([]byte("first")); done <- err }()
+	<-header
+	try := make(chan error, 1)
+	go func() { try <- s.TryWriteAll([]byte("second")) }()
+	var err error
+	select {
+	case err = <-try:
+	case <-time.After(time.Second):
+		t.Error("TryWriteAll waited for a pending Write")
+	}
+	close(release)
+	require.NoError(t, <-done)
+	require.ErrorIs(t, err, quic.ErrWouldBlock)
+	require.Equal(t, getDataFrame([]byte("first")), wire.Bytes())
+	require.NoError(t, s.TryWriteAll([]byte("second")))
+	require.Equal(t, append(getDataFrame([]byte("first")), getDataFrame([]byte("second"))...), wire.Bytes())
+}
+
+func TestStreamConcurrentDataWrites(t *testing.T) {
+	qstr := NewMockDatagramStream(gomock.NewController(t))
+	qstr.EXPECT().StreamID().Return(quic.StreamID(42)).AnyTimes()
+	var mu sync.Mutex
+	var wire bytes.Buffer
+	qstr.EXPECT().Write(gomock.Any()).DoAndReturn(func(p []byte) (int, error) {
+		mu.Lock()
+		n, err := wire.Write(p)
+		mu.Unlock()
+		runtime.Gosched()
+		return n, err
+	}).AnyTimes()
+	s := newStream(qstr, nil, nil, nil, nil)
+	const writers = 16
+	var wg sync.WaitGroup
+	for i := 1; i <= writers; i++ {
+		wg.Go(func() {
+			payload := bytes.Repeat([]byte{byte(i)}, i*31)
+			if n, err := s.Write(payload); n != len(payload) || err != nil {
+				t.Errorf("write %d: %d, %v", i, n, err)
+			}
+		})
+	}
+	wg.Wait()
+	var seen [writers + 1]bool
+	fp := frameParser{r: &wire}
+	for range writers {
+		f, err := fp.ParseNext(nil)
+		require.NoError(t, err)
+		require.IsType(t, &dataFrame{}, f)
+		length := f.(*dataFrame).Length
+		require.Greater(t, length, uint64(0))
+		require.LessOrEqual(t, length, uint64(writers*31))
+		payload := make([]byte, length)
+		_, err = io.ReadFull(&wire, payload)
+		require.NoError(t, err)
+		i := int(payload[0])
+		require.Equal(t, i*31, len(payload))
+		require.Equal(t, bytes.Repeat(payload[:1], len(payload)), payload)
+		require.False(t, seen[i])
+		seen[i] = true
+	}
+	require.Empty(t, wire.Bytes())
 }
 
 func TestRequestStream(t *testing.T) {

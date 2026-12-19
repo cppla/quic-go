@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -444,17 +445,40 @@ func writeTrailers(wr io.Writer, trailers http.Header, streamID quic.StreamID, q
 	return true, err
 }
 
+// Save the original, size-checked buffer only when interrupted. Its
+// length counts bytes read, and its capacity is the complete payload size.
+type interruptedTrailer struct {
+	prefix   []byte
+	terminal error
+}
+
 func decodeTrailers(r io.Reader, hf *headersFrame, maxHeaderBytes int, decoder *qpack.Decoder, qlogger qlogwriter.Recorder, streamID quic.StreamID) (http.Header, error) {
 	if hf.Length > uint64(maxHeaderBytes) {
 		maybeQlogInvalidHeadersFrame(qlogger, streamID, hf.Length)
 		return nil, fmt.Errorf("http3: HEADERS frame too large: %d bytes (max: %d)", hf.Length, maxHeaderBytes)
 	}
 
-	b := make([]byte, hf.Length)
-	if _, err := io.ReadFull(r, b); err != nil {
+	var b []byte
+	if hf.interrupted != nil {
+		b = hf.interrupted.prefix
+	} else {
+		b = make([]byte, 0, hf.Length)
+	}
+	n, err := io.ReadFull(r, b[len(b):cap(b)])
+	if err != nil {
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			if hf.interrupted == nil {
+				hf.interrupted = &interruptedTrailer{}
+			}
+			hf.interrupted.prefix = b[:len(b)+n]
+		} else if err == io.EOF {
+			// The HEADERS frame promised bytes that never arrived.
+			err = io.ErrUnexpectedEOF
+		}
 		return nil, err
 	}
-	decodeFn := decoder.Decode(b)
+	hf.interrupted = nil
+	decodeFn := decoder.Decode(b[:cap(b)])
 	var fields []qpack.HeaderField
 	var headerFields *[]qpack.HeaderField
 	if qlogger != nil {
