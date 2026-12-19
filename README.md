@@ -6,7 +6,7 @@ shared HTTP/3 connections, and flow control for long-lived streams.
 
 ## Using this library
 
-Build with Go 1.27.4 or later. Keep imports under `github.com/apernet/quic-go`
+Build with Go 1.27.5 or later. Keep imports under `github.com/apernet/quic-go`
 and `github.com/refraction-networking/utls`. Go applies the main module's
 replacement directives, so include both replacements in your application's
 `go.mod` and commit the resulting `go.sum`.

@@ -37,9 +37,10 @@ func TestSendStreamSharedSendCredit(t *testing.T) {
 			reserve()
 		}
 		err = <-result
-		if i == 0 {
+		switch i {
+		case 0:
 			require.NoError(t, err)
-		} else if i == 1 {
+		case 1:
 			require.ErrorIs(t, err, ErrWouldBlock)
 		}
 		require.NotNil(t, frame.Frame)

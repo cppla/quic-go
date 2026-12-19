@@ -43,7 +43,6 @@ func TestFramerBlockedPassSkipsRepeatedProbes(t *testing.T) {
 			})
 		}
 	}
-
 }
 
 func TestFramerBlockedPassWakeup(t *testing.T) {

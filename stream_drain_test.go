@@ -46,6 +46,14 @@ func requireDrainClosed(t *testing.T, done <-chan struct{}) {
 }
 
 func TestOutgoingBidiDrainFIN(t *testing.T) {
+	for _, v := range []protocol.Version{protocol.Version1, protocol.Version2} {
+		t.Run(v.String(), func(t *testing.T) {
+			testOutgoingBidiDrainFIN(t, v)
+		})
+	}
+}
+
+func testOutgoingBidiDrainFIN(t *testing.T, v protocol.Version) {
 	c := newStreamDrainConn(t)
 	requireDrainClosed(t, c.OutgoingBidirectionalStreamsDone())
 	// Neither the local control stream nor a peer-initiated bidi stream counts.
@@ -66,7 +74,7 @@ func TestOutgoingBidiDrainFIN(t *testing.T) {
 
 	_, err = s.Write([]byte("payload"))
 	require.NoError(t, err)
-	data, _, _ := s.popStreamFrame(1200, protocol.Version1)
+	data, _, _ := s.popStreamFrame(1200, v)
 	require.NotNil(t, data.Frame)
 	require.False(t, data.Frame.Fin)
 	require.NoError(t, s.Close())
@@ -75,13 +83,13 @@ func TestOutgoingBidiDrainFIN(t *testing.T) {
 	requireDrainPending(t, done)
 	require.Equal(t, done, c.OutgoingBidirectionalStreamsDone())
 
-	fin, _, _ := s.popStreamFrame(1200, protocol.Version1)
+	fin, _, _ := s.popStreamFrame(1200, v)
 	require.NotNil(t, fin.Frame)
 	require.True(t, fin.Frame.Fin)
 	requireDrainPending(t, done)
 	fin.Handler.OnLost(fin.Frame)
 	requireDrainPending(t, done)
-	retry, _ := s.sendStr.popRetransmissionFrame(1200, protocol.Version1)
+	retry, _ := s.sendStr.popRetransmissionFrame(1200, v)
 	require.NotNil(t, retry.Frame)
 	require.True(t, retry.Frame.Fin)
 	retry.Handler.OnAcked(retry.Frame)
