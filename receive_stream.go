@@ -262,10 +262,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 		}
 
 		if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsLast {
-			s.currentFrame = nil
-			if s.currentFrameDone != nil {
-				s.currentFrameDone()
-			}
+			s.releaseCurrentFrame()
 			s.errorRead = true
 			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, io.EOF
 		}
@@ -394,15 +391,23 @@ func (s *ReceiveStream) peekImpl(b []byte) (int, error) {
 	}
 }
 
-func (s *ReceiveStream) dequeueNextFrame() {
-	var offset protocol.ByteCount
-	// We're done with the last frame. Release the buffer.
+func (s *ReceiveStream) releaseCurrentFrame() {
 	if s.currentFrameDone != nil {
 		s.currentFrameDone()
+		s.currentFrameDone = nil
 	}
+	s.currentFrame = nil
+	s.readPosInFrame = 0
+}
+
+func (s *ReceiveStream) dequeueNextFrame() {
+	s.releaseCurrentFrame()
+	if s.cancelledLocally {
+		return
+	}
+	var offset protocol.ByteCount
 	offset, s.currentFrame, s.currentFrameDone = s.frameQueue.Pop()
 	s.currentFrameIsLast = offset+protocol.ByteCount(len(s.currentFrame)) >= s.finalOffset && !s.cancelledRemotely
-	s.readPosInFrame = 0
 }
 
 // CancelRead aborts receiving on this stream.
@@ -436,9 +441,14 @@ func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNe
 		return false
 	}
 	s.cancelledLocally = true
+	// The send half may remain active long after we stop reading. Release
+	// buffers now, independently of when the final offset becomes known.
+	s.releaseCurrentFrame()
+	s.frameQueue.discard()
 	if s.errorRead {
 		return false
 	}
+	s.currentFrameIsLast = false // discarding a partial last frame isn't EOF
 	if s.cancelledRemotely {
 		// A reader may still be waiting for the reliable prefix after RESET_STREAM_AT.
 		s.signalRead()
@@ -479,6 +489,7 @@ func (s *ReceiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now monot
 		s.finalOffset = maxOffset
 	}
 	if s.cancelledLocally {
+		frame.PutBack()
 		return nil
 	}
 	if err := s.frameQueue.Push(frame.Data, frame.Offset, frame.PutBack); err != nil {

@@ -1220,3 +1220,101 @@ func TestReceiveStreamResetStreamAtAfterResetStream(t *testing.T) {
 	require.ErrorIs(t, err, &StreamError{StreamID: 42, ErrorCode: 1337, Remote: true})
 	require.Zero(t, n)
 }
+
+// Count releases on the real receive path, including flow control and FIN.
+func queueTrackedReceiveFrame(t *testing.T, s *ReceiveStream, f *wire.StreamFrame, released *int) {
+	t.Helper()
+	require.NoError(t, s.handleStreamFrame(f, monotime.Now()))
+	entry := s.frameQueue.queue[f.Offset]
+	putBack := entry.DoneCb
+	require.NotNil(t, putBack)
+	entry.DoneCb = func() {
+		(*released)++
+		putBack()
+	}
+	s.frameQueue.queue[f.Offset] = entry
+}
+
+func TestReceiveStreamCancelReadReleasesFrames(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		offsets []protocol.ByteCount
+		fin     bool
+	}{
+		{"partial last frame", []protocol.ByteCount{0}, true},
+		{"queued frames", []protocol.ByteCount{0, 4, 8}, true},
+		{"gap without FIN", []protocol.ByteCount{0, 8}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := windowReserveTestConn(t, &Config{})
+			stream := newStream(t.Context(), 0, c, c.newFlowController(0), false)
+			s := stream.receiveStr
+			released := make([]int, len(tc.offsets))
+			for i, offset := range tc.offsets {
+				queueTrackedReceiveFrame(t, s, &wire.StreamFrame{
+					Offset: offset, Data: []byte("data"), Fin: tc.fin && i == len(tc.offsets)-1,
+				}, &released[i])
+			}
+
+			n, err := stream.Read(make([]byte, 1))
+			require.NoError(t, err)
+			require.Equal(t, 1, n)
+			stream.CancelRead(42)
+			stream.CancelRead(43)
+			_, err = stream.Read(make([]byte, 1))
+			require.ErrorIs(t, err, &StreamError{StreamID: 0, ErrorCode: 42})
+			_, err = stream.Peek(make([]byte, 1))
+			require.ErrorIs(t, err, &StreamError{StreamID: 0, ErrorCode: 42})
+			if !tc.fin {
+				require.NoError(t, s.handleStreamFrame(&wire.StreamFrame{Offset: 4, Data: []byte("late")}, monotime.Now()))
+			}
+			require.Nil(t, s.currentFrame)
+			require.Nil(t, s.currentFrameDone)
+			require.Empty(t, s.frameQueue.queue)
+			for _, count := range released {
+				require.Equal(t, 1, count)
+			}
+			n, err = stream.Write([]byte("still sending"))
+			require.NoError(t, err)
+			require.Equal(t, len("still sending"), n)
+		})
+	}
+}
+
+func TestReceiveStreamCancelReadAfterFrameRelease(t *testing.T) {
+	c := windowReserveTestConn(t, &Config{})
+	stream := newStream(t.Context(), 0, c, c.newFlowController(0), false)
+	s := stream.receiveStr
+	released := 0
+	queueTrackedReceiveFrame(t, s, &wire.StreamFrame{Data: []byte("end"), Fin: true}, &released)
+	n, err := stream.Read(make([]byte, 3))
+	require.Equal(t, 3, n)
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, 1, released)
+	stream.CancelRead(42)
+	_, err = stream.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+	require.Equal(t, 1, released)
+}
+
+func TestReceiveStreamCancelReadDiscardsReliablePrefix(t *testing.T) {
+	c := windowReserveTestConn(t, &Config{})
+	stream := newStream(t.Context(), 0, c, c.newFlowController(0), true)
+	s := stream.receiveStr
+	require.NoError(t, s.handleResetStreamFrame(&wire.ResetStreamFrame{
+		StreamID: 0, ErrorCode: 12, FinalSize: 16, ReliableSize: 12,
+	}, monotime.Now()))
+	released := 0
+	for _, offset := range []protocol.ByteCount{0, 8} {
+		queueTrackedReceiveFrame(t, s, &wire.StreamFrame{Offset: offset, Data: []byte("data")}, &released)
+	}
+	n, err := stream.Read(make([]byte, 1))
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	require.Zero(t, released)
+	stream.CancelRead(42)
+	stream.CancelRead(42)
+	require.Equal(t, 2, released)
+	_, err = stream.Read(make([]byte, 1))
+	require.ErrorIs(t, err, &StreamError{StreamID: 0, ErrorCode: 12, Remote: true})
+}

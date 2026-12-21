@@ -96,7 +96,7 @@ func (s *expireAfterFrameType) Read(p []byte) (int, error) {
 
 func TestStreamReadResumesAfterFrameHeaderDeadline(t *testing.T) {
 	client, server := newStreamPair(t)
-	str := newStream(&expireAfterFrameType{datagramStream: newStateTrackingStream(client, &mockStreamClearer{}, nil)}, nil, nil, nil, nil)
+	str := newStream(&expireAfterFrameType{datagramStream: newStateTrackingStream(t.Context(), client, &mockStreamClearer{}, nil)}, nil, nil, nil, nil)
 	require.NoError(t, str.SetReadDeadline(time.Now().Add(scaleDuration(3*time.Second))))
 	_, err := server.Write(getDataFrame([]byte("abc")))
 	require.NoError(t, err)

@@ -74,7 +74,7 @@ func TestStreamReadFrameInterrupted(t *testing.T) {
 
 func TestStreamReadTruncatedDATAWithFIN(t *testing.T) {
 	client, server := newStreamPair(t)
-	str := newStream(newStateTrackingStream(client, &mockStreamClearer{}, nil), nil, nil, nil, nil)
+	str := newStream(newStateTrackingStream(t.Context(), client, &mockStreamClearer{}, nil), nil, nil, nil, nil)
 	require.NoError(t, str.SetReadDeadline(time.Now().Add(scaleDuration(3*time.Second))))
 	_, err := server.Write([]byte{0, 3, 'a'})
 	require.NoError(t, err)

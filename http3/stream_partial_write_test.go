@@ -93,3 +93,66 @@ func TestStreamPartialDATAWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestResponseWriterPartialDATAWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		buffered             string
+		call, written, wantN int
+		err                  error
+	}{
+		{"incomplete header", "", 1, 1, 0, os.ErrDeadlineExceeded},
+		{"header completed with error", "", 1, 2, 0, os.ErrDeadlineExceeded},
+		{"payload timeout", "", 2, 1, 1, os.ErrDeadlineExceeded},
+		{"short payload", "", 2, 1, 1, nil},
+		{"buffered prefix", "foo", 2, 1, 0, os.ErrDeadlineExceeded},
+		{"after buffered prefix", "foo", 2, 3, 0, os.ErrDeadlineExceeded},
+		{"payload after prefix", "foo", 3, 1, 1, os.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := &partialDataStream{failAt: tc.call, written: tc.written, err: tc.err}
+			s := &Stream{datagramStream: raw}
+			w := newResponseWriter(s, nil, false, nil)
+			w.WriteHeader(200)
+			w.headerWritten = true
+			w.smallResponseBuf = []byte(tc.buffered)
+			payload := []byte("abc")
+			n, err := w.Write(payload)
+			require.Equal(t, tc.wantN, n)
+			wantErr := tc.err
+			if wantErr == nil {
+				wantErr = io.ErrShortWrite
+			}
+			require.ErrorIs(t, err, wantErr)
+			before := raw.wire.String()
+			require.NoError(t, w.SetWriteDeadline(time.Time{}))
+			n, err = w.Write(payload[n:])
+			require.Zero(t, n)
+			require.ErrorIs(t, err, io.ErrClosedPipe)
+			require.ErrorIs(t, s.TryWriteAll([]byte("x")), io.ErrClosedPipe)
+			require.ErrorIs(t, w.FlushError(), io.ErrClosedPipe)
+			w.declareTrailer("Checksum")
+			w.Header().Set("Checksum", "ignored")
+			require.ErrorIs(t, w.writeTrailers(), io.ErrClosedPipe)
+			require.Equal(t, before, raw.wire.String())
+			require.Equal(t, []quic.StreamErrorCode{quic.StreamErrorCode(ErrCodeRequestCanceled)}, raw.resets)
+		})
+	}
+}
+
+func TestResponseWriterRetryBeforeDATAHeader(t *testing.T) {
+	raw := &partialDataStream{failAt: 1, err: os.ErrDeadlineExceeded}
+	w := newResponseWriter(&Stream{datagramStream: raw}, nil, false, nil)
+	w.Header().Set("Content-Length", "3")
+	w.WriteHeader(200)
+	w.headerWritten = true
+	n, err := w.Write([]byte("abc"))
+	require.Zero(t, n)
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+	require.NoError(t, w.SetWriteDeadline(time.Time{}))
+	n, err = w.Write([]byte("abc"))
+	require.NoError(t, err)
+	require.Equal(t, 3, n)
+	require.Equal(t, []byte{0, 3, 'a', 'b', 'c'}, raw.wire.Bytes())
+	require.Empty(t, raw.resets)
+}

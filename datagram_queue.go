@@ -48,6 +48,12 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 	h.sendMx.Lock()
 
 	for {
+		// Check under the same lock as CloseWithError, including after a
+		// blocked sender wakes up with both space and closure signaled.
+		if h.closeErr != nil {
+			h.sendMx.Unlock()
+			return h.closeErr
+		}
 		if h.sendQueue.Len() < maxDatagramSendQueueLen {
 			h.sendQueue.PushBack(f)
 			h.sendMx.Unlock()
@@ -132,6 +138,8 @@ func (h *datagramQueue) Receive(ctx context.Context) ([]byte, error) {
 }
 
 func (h *datagramQueue) CloseWithError(e error) {
+	h.sendMx.Lock()
+	defer h.sendMx.Unlock()
 	h.closeErr = e
 	close(h.closed)
 }

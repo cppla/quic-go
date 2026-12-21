@@ -157,12 +157,13 @@ func (s *Stream) hasMoreData() bool {
 // Write writes b in a DATA frame. If a write leaves an incomplete frame,
 // the send side is reset. A deadline can be retried at a frame boundary.
 func (s *Stream) Write(b []byte) (int, error) {
-	return s.writeDataFrame(b, 0)
+	return s.writeDataFrame(b, 0, nil)
 }
 
-// Only the internal request body copier owns writable space before the
-// payload. Public Write inputs have no prefix and must remain untouched.
-func (s *Stream) writeDataFrame(buf []byte, prefix int) (int, error) {
+// writeDataFrame writes buf[prefix:] and tail as one DATA frame. The request
+// body copier reserves writable space for the header. The response writer can
+// append new bytes to buffered data without copying either slice.
+func (s *Stream) writeDataFrame(buf []byte, prefix int, tail []byte) (int, error) {
 	b := buf[prefix:]
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
@@ -170,18 +171,19 @@ func (s *Stream) writeDataFrame(buf []byte, prefix int) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 
-	header := (&dataFrame{Length: uint64(len(b))}).Append(s.writeHeader[:0])
+	length := len(b) + len(tail)
+	header := (&dataFrame{Length: uint64(length)}).Append(s.writeHeader[:0])
 	if s.qlogger != nil {
 		s.qlogger.RecordEvent(qlog.FrameCreated{
 			StreamID: s.StreamID(),
 			Raw: qlog.RawInfo{
-				Length:        len(header) + len(b),
-				PayloadLength: len(b),
+				Length:        len(header) + length,
+				PayloadLength: length,
 			},
 			Frame: qlog.Frame{Frame: qlog.DataFrame{}},
 		})
 	}
-	if prefix >= len(header) {
+	if prefix >= len(header) && len(tail) == 0 {
 		frame := buf[prefix-len(header):]
 		copy(frame, header)
 		n, err := s.writeUnframed(frame)
@@ -197,7 +199,7 @@ func (s *Stream) writeDataFrame(buf []byte, prefix int) (int, error) {
 	}
 	n, err := s.writeUnframed(header)
 	if err != nil || n != len(header) {
-		if n > 0 && (n < len(header) || len(b) > 0) {
+		if n > 0 && (n < len(header) || length > 0) {
 			s.abortDataFrame()
 		}
 		if err == nil {
@@ -206,7 +208,12 @@ func (s *Stream) writeDataFrame(buf []byte, prefix int) (int, error) {
 		return 0, err
 	}
 	n, err = s.writeUnframed(b)
-	if n < len(b) {
+	if n == len(b) && err == nil && len(tail) > 0 {
+		var m int
+		m, err = s.writeUnframed(tail)
+		n += m
+	}
+	if n < length {
 		s.abortDataFrame()
 		if err == nil {
 			err = io.ErrShortWrite
@@ -220,6 +227,16 @@ func (s *Stream) writeDataFrame(buf []byte, prefix int) (int, error) {
 func (s *Stream) abortDataFrame() {
 	s.writeAborted = true
 	s.CancelWrite(quic.StreamErrorCode(ErrCodeRequestCanceled))
+}
+
+// A flush with no DATA or a trailer write can bypass writeDataFrame.
+func (s *Stream) checkWriteError() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.writeAborted {
+		return io.ErrClosedPipe
+	}
+	return nil
 }
 
 // TryWriteAll writes b in a DATA frame if the entire frame can be queued immediately.

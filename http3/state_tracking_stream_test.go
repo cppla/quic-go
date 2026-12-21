@@ -72,7 +72,7 @@ func testStateTrackingStreamRead(t *testing.T, reset bool) {
 	client, server := newStreamPair(t)
 
 	var clearer mockStreamClearer
-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
+	str := newStateTrackingStream(t.Context(), client, &clearer, func(b []byte) error { return nil })
 
 	// deadline errors are ignored
 	client.SetReadDeadline(time.Now())
@@ -118,7 +118,7 @@ func TestStateTrackingStreamRemoteCancelation(t *testing.T) {
 	client, server := newStreamPair(t)
 
 	var clearer mockStreamClearer
-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
+	str := newStateTrackingStream(t.Context(), client, &clearer, func(b []byte) error { return nil })
 
 	_, err := str.Write([]byte("foo"))
 	require.NoError(t, err)
@@ -153,7 +153,7 @@ func TestStateTrackingStreamLocalCancelation(t *testing.T) {
 	client, _ := newStreamPair(t)
 
 	var clearer mockStreamClearer
-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
+	str := newStateTrackingStream(t.Context(), client, &clearer, func(b []byte) error { return nil })
 
 	_, err := str.Write([]byte("foobar"))
 	require.NoError(t, err)
@@ -171,7 +171,7 @@ func TestStateTrackingStreamClose(t *testing.T) {
 	client, _ := newStreamPair(t)
 
 	var clearer mockStreamClearer
-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
+	str := newStateTrackingStream(t.Context(), client, &clearer, func(b []byte) error { return nil })
 
 	require.Nil(t, clearer.cleared)
 	checkDatagramReceive(t, str)
@@ -195,7 +195,7 @@ func TestStateTrackingStreamReceiveThenSend(t *testing.T) {
 	client, server := newStreamPair(t)
 
 	var clearer mockStreamClearer
-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
+	str := newStateTrackingStream(t.Context(), client, &clearer, func(b []byte) error { return nil })
 
 	_, err := server.Write([]byte("foobar"))
 	require.NoError(t, err)
@@ -222,7 +222,7 @@ func TestStateTrackingStreamSendThenReceive(t *testing.T) {
 	client, server := newStreamPair(t)
 
 	var clearer mockStreamClearer
-	str := newStateTrackingStream(client, &clearer, func(b []byte) error { return nil })
+	str := newStateTrackingStream(t.Context(), client, &clearer, func(b []byte) error { return nil })
 
 	server.CancelRead(1234)
 
@@ -252,7 +252,7 @@ func TestStateTrackingStreamSendThenReceive(t *testing.T) {
 func TestDatagramReceiving(t *testing.T) {
 	client, _ := newStreamPair(t)
 
-	str := newStateTrackingStream(client, nil, func(b []byte) error { return nil })
+	str := newStateTrackingStream(t.Context(), client, nil, func(b []byte) error { return nil })
 	type result struct {
 		data []byte
 		err  error
@@ -303,7 +303,7 @@ func TestDatagramSending(t *testing.T) {
 	errors := []error{nil, nil, assert.AnError}
 	client, _ := newStreamPair(t)
 
-	str := newStateTrackingStream(client, nil, func(b []byte) error {
+	str := newStateTrackingStream(t.Context(), client, nil, func(b []byte) error {
 		sendQueue = append(sendQueue, b)
 		err := errors[0]
 		errors = errors[1:]

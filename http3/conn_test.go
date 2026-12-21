@@ -481,3 +481,40 @@ func testConnDatagramFailures(t *testing.T, datagram []byte) {
 		t.Fatal("timeout waiting for close")
 	}
 }
+
+func TestConnDatagramReceiveAfterConnectionClose(t *testing.T) {
+	for _, halfClosed := range []bool{false, true} {
+		name := "open stream"
+		if halfClosed {
+			name = "local FIN"
+		}
+		t.Run(name, func(t *testing.T) {
+			client, _ := newConnPair(t, withDatagrams())
+			conn := newRawConn(client, true, func() {}, nopControlStrHandler, nil, nil)
+			str, err := client.OpenStream()
+			require.NoError(t, err)
+			stream := conn.TrackStream(str)
+			if halfClosed {
+				require.NoError(t, stream.Close())
+				// A local FIN closes only the send direction.
+				stream.enqueueDatagram([]byte("response"))
+				b, err := stream.ReceiveDatagram(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, []byte("response"), b)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(time.Second))
+			defer cancel()
+			waiting := make(chan error, 1)
+			go func() {
+				_, err := stream.ReceiveDatagram(ctx)
+				waiting <- err
+			}()
+			require.NoError(t, client.CloseWithError(42, "done"))
+			cause := context.Cause(client.Context())
+			require.Error(t, cause)
+			require.ErrorIs(t, <-waiting, cause)
+			_, err = stream.ReceiveDatagram(ctx)
+			require.ErrorIs(t, err, cause)
+		})
+	}
+}

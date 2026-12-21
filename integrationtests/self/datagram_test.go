@@ -429,3 +429,22 @@ func TestDatagramLoss(t *testing.T) {
 		assert.EqualValues(t, numDatagrams-numDroppedToClient, clientDatagrams, "datagrams received by the client")
 	})
 }
+
+func TestSendDatagramAfterConnectionClose(t *testing.T) {
+	config := getQuicConfig(&quic.Config{EnableDatagrams: true})
+	ln, err := quic.Listen(newUDPConnLocalhost(t), getTLSConfig(), config)
+	require.NoError(t, err)
+	defer ln.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+	defer cancel()
+	client, err := quic.Dial(ctx, newUDPConnLocalhost(t), ln.Addr(), getTLSClientConfig(), config)
+	require.NoError(t, err)
+	defer client.CloseWithError(0, "")
+	server, err := ln.Accept(ctx)
+	require.NoError(t, err)
+	defer server.CloseWithError(0, "")
+
+	require.NoError(t, client.CloseWithError(42, "done"))
+	require.Error(t, client.Context().Err())
+	require.ErrorIs(t, client.SendDatagram([]byte("late")), context.Cause(client.Context()))
+}

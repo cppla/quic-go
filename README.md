@@ -49,12 +49,21 @@ That history includes [quic-go v0.63.0](https://github.com/quic-go/quic-go/tree/
   by the configured idle timeout. Explicit Transport.Close interrupts it.
 - Canceling a blocked upload closes its body. Requests waiting for SETTINGS
   also observe cancellation. Each retry owns its own body. A partially
-  written DATA frame aborts the send side, preserving frame boundaries.
+  written DATA frame aborts the send side for both requests and responses.
+  A deadline before the first frame byte still permits a retry. See
+  [partial write tests](http3/stream_partial_write_test.go).
+- Reject new DATAGRAM sends after the connection closes, including after a
+  blocked sender wakes up. Connection shutdown also wakes an HTTP/3
+  datagram reader even when it never reads stream data. Sending a local
+  FIN alone still permits reception. See [queue tests](datagram_queue_test.go)
+  and [HTTP/3 connection tests](http3/conn_test.go).
 - Split queued TryWriteAll data by copying the prefix for each packet.
   Pending reliable resets respect stream and connection credit. A blocked
   scheduler head yields to streams with already reserved data or a FIN.
   Abandoning a reliable receive prefix returns its unread credit and wakes
-  the connection when a window update is due.
+  the connection when a window update is due. CancelRead releases the
+  current receive buffer and queued frames even if the send side stays
+  open. See [receive stream tests](receive_stream_test.go).
 - A successful empty UDP batch is retried up to the no-progress limit.
   A zero-length UDP datagram still counts as a received message.
 - Serialize complete HTTP/3 DATA frames across concurrent writers. A

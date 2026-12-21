@@ -16,7 +16,7 @@ import (
 
 func TestStreamReadResumesTrailerAfterDeadline(t *testing.T) {
 	client, server := newStreamPair(t)
-	wire := newStateTrackingStream(client, &mockStreamClearer{}, nil)
+	wire := newStateTrackingStream(t.Context(), client, &mockStreamClearer{}, nil)
 	var rec events.Recorder
 	var got http.Header
 	decoder := qpack.NewDecoder()
@@ -67,7 +67,7 @@ func TestStreamReadResumesTrailerAfterDeadline(t *testing.T) {
 
 func TestStreamReadTruncatedTrailer(t *testing.T) {
 	client, server := newStreamPair(t)
-	wire := newStateTrackingStream(client, &mockStreamClearer{}, nil)
+	wire := newStateTrackingStream(t.Context(), client, &mockStreamClearer{}, nil)
 	str := newStream(wire, nil, nil, func(r io.Reader, f *headersFrame) error {
 		_, err := decodeTrailers(r, f, 4096, qpack.NewDecoder(), nil, client.StreamID())
 		return err

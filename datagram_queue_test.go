@@ -178,3 +178,17 @@ func TestDatagramQueueClose(t *testing.T) {
 		}
 	})
 }
+
+func TestDatagramQueueCloseWithSpace(t *testing.T) {
+	for _, queued := range []int{0, maxDatagramSendQueueLen - 1} {
+		scheduled := 0
+		queue := newDatagramQueue(func() { scheduled++ }, utils.DefaultLogger)
+		for range queued {
+			require.NoError(t, queue.Add(&wire.DatagramFrame{}))
+		}
+		queue.CloseWithError(assert.AnError)
+		require.ErrorIs(t, queue.Add(&wire.DatagramFrame{}), assert.AnError)
+		require.Equal(t, queued, scheduled)
+		require.Equal(t, queued, queue.sendQueue.Len())
+	}
+}

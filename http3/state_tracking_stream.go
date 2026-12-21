@@ -21,6 +21,7 @@ const streamDatagramQueueLen = 32
 type stateTrackingStream struct {
 	*quic.Stream
 
+	connCtx      context.Context
 	sendDatagram func([]byte) error
 	hasData      chan struct{}
 	queue        [][]byte // TODO: use a ring buffer
@@ -38,9 +39,10 @@ type streamClearer interface {
 	clearStream(quic.StreamID)
 }
 
-func newStateTrackingStream(s *quic.Stream, clearer streamClearer, sendDatagram func([]byte) error) *stateTrackingStream {
+func newStateTrackingStream(connCtx context.Context, s *quic.Stream, clearer streamClearer, sendDatagram func([]byte) error) *stateTrackingStream {
 	t := &stateTrackingStream{
 		Stream:       s,
+		connCtx:      connCtx,
 		clearer:      clearer,
 		sendDatagram: sendDatagram,
 		hasData:      make(chan struct{}, 1),
@@ -171,6 +173,10 @@ start:
 	select {
 	case <-ctx.Done():
 		return nil, context.Cause(ctx)
+	case <-s.connCtx.Done():
+		// A datagram-only reader might never call Read. The stream
+		// context ends on a local FIN, which still allows receiving.
+		return nil, context.Cause(s.connCtx)
 	case <-s.hasData:
 	}
 	goto start

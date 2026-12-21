@@ -224,6 +224,18 @@ func (s *frameSorter) Pop() (protocol.ByteCount, []byte, func()) {
 	return offset, entry.Data, entry.DoneCb
 }
 
+// discard releases all remaining entries, including those after gaps.
+// The sorter must not be pushed to again.
+func (s *frameSorter) discard() {
+	for _, entry := range s.queue {
+		if entry.DoneCb != nil {
+			entry.DoneCb()
+		}
+	}
+	s.queue = nil
+	s.gapTree = nil
+}
+
 // HasMoreData says if there is any more data queued at *any* offset.
 func (s *frameSorter) HasMoreData() bool {
 	return len(s.queue) > 0

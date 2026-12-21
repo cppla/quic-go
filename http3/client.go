@@ -483,7 +483,7 @@ func copyBodyBuffer(dst io.Writer, src io.Reader, buf []byte) (int64, error) {
 			var err error
 			if n <= 4096 && len(buf)-n >= bodyFramePrefix {
 				copy(buf[bodyFramePrefix:], buf[:n])
-				nw, err = s.str.writeDataFrame(buf[:bodyFramePrefix+n], bodyFramePrefix)
+				nw, err = s.str.writeDataFrame(buf[:bodyFramePrefix+n], bodyFramePrefix, nil)
 			} else {
 				nw, err = s.str.Write(buf[:n])
 				if nw != n && err == nil {

@@ -788,10 +788,12 @@ func TestHTTPDeadlines(t *testing.T) {
 			require.Greater(t, time.Now(), expectedEnd)
 			require.Positive(t, res.n)
 			require.Less(t, res.n, len(payload))
-			// FIN in a DATA payload must not look like a complete response.
+			// Resetting the incomplete DATA frame can discard any bytes
+			// that were buffered when the deadline hit.
 			body, err := io.ReadAll(&readerWithTimeout{Reader: resp.Body, Timeout: 2 * deadlineDelay})
-			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-			require.Equal(t, payload[:res.n], body)
+			require.ErrorIs(t, err, &http3.Error{Remote: true, ErrorCode: http3.ErrCodeRequestCanceled})
+			require.LessOrEqual(t, len(body), res.n)
+			require.Equal(t, payload[:len(body)], body)
 		case <-time.After(2 * deadlineDelay):
 			t.Fatal("handler did not report the write deadline")
 		}
