@@ -1,5 +1,5 @@
-github.com/cppla/utls v0.0.0-20261219144719-d4b657d4de2a h1:WGHCLS3Vdmho0H3Pfjk8i/DEiMtff0DJW8oL3i6On1E=
-github.com/cppla/utls v0.0.0-20261219144719-d4b657d4de2a/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
+github.com/cppla/utls v0.0.0-20261221081319-0214c99182d1 h1:RQEBF7AKyeqcTJpOumB/gn2iiSb4fnm7VbGEgkP28aU=
+github.com/cppla/utls v0.0.0-20261221081319-0214c99182d1/go.mod h1:rc/ctWeKlh9LSk5k90KlSPcwF7P6D31mn/9GI2NAfBI=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/google/go-cmp v0.6.0 h1:ofyhxvXcZhMsU5ulbFiLKl/XBFqE1GSq7atu8tAmTRI=
 github.com/google/go-cmp v0.6.0/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=

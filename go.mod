@@ -3,7 +3,7 @@ module github.com/apernet/quic-go
 go 1.27.5
 
 // Keep one uTLS module identity across QUIC consumers. See README.md.
-replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261219144719-d4b657d4de2a
+replace github.com/refraction-networking/utls => github.com/cppla/utls v0.0.0-20261221081319-0214c99182d1
 
 require (
 	github.com/quic-go/go-ossfuzz-seeds v0.1.0
