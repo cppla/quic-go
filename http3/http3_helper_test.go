@@ -226,8 +226,15 @@ type quicReceiveStream interface {
 
 func expectStreamReadReset(t *testing.T, str quicReceiveStream, errCode quic.StreamErrorCode) {
 	t.Helper()
+	expectStreamReadResetAfter(t, str, errCode, 0)
+}
 
-	str.SetReadDeadline(time.Now().Add(time.Second))
+// A reset triggered by a server timeout cannot arrive before that timer fires.
+// Allow the same second for scheduling and delivery as for an immediate reset.
+func expectStreamReadResetAfter(t *testing.T, str quicReceiveStream, errCode quic.StreamErrorCode, delay time.Duration) {
+	t.Helper()
+
+	require.NoError(t, str.SetReadDeadline(time.Now().Add(delay+time.Second)))
 	_, err := str.Read([]byte{0})
 	require.Error(t, err)
 	if errors.Is(err, os.ErrDeadlineExceeded) {

@@ -501,11 +501,14 @@ func TestServerDispatcherStreamCredit(t *testing.T) {
 
 	// Rejected streams, incomplete frame types and HTTP requests are owned
 	// by HTTP/3. Each must return its credit so the next stream can open.
-	for _, typ := range []byte{0x22, 0x40} {
-		str = open([]byte{typ})
-		expectStreamReadReset(t, str, quic.StreamErrorCode(ErrCodeRequestIncomplete))
-		str.CancelWrite(0)
-	}
+	str = open([]byte{0x22}) // rejected immediately
+	expectStreamReadReset(t, str, quic.StreamErrorCode(ErrCodeRequestIncomplete))
+	str.CancelWrite(0)
+
+	str = open([]byte{0x40}) // incomplete two-byte varint, reset on header timeout
+	expectStreamReadResetAfter(t, str, quic.StreamErrorCode(ErrCodeRequestIncomplete), s.ReadHeaderTimeout)
+	str.CancelWrite(0)
+
 	for range 2 {
 		str = open(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
 		require.NoError(t, str.Close())
@@ -532,7 +535,7 @@ func TestServerReadHeaderTimeout(t *testing.T) {
 	require.NoError(t, err)
 	_, err = str.Write(req[:5]) // incomplete HEADERS frame
 	require.NoError(t, err)
-	expectStreamReadReset(t, str, quic.StreamErrorCode(ErrCodeRequestIncomplete))
+	expectStreamReadResetAfter(t, str, quic.StreamErrorCode(ErrCodeRequestIncomplete), s.ReadHeaderTimeout)
 
 	// the timeout doesn't apply to the request body
 	str, err = clientConn.OpenStream()

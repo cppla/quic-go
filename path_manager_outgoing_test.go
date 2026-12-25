@@ -14,12 +14,13 @@ import (
 
 func TestPathManagerOutgoingPathProbing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
+		var scheduled int
 		pm := newPathManagerOutgoing(
 			func(id pathID) (protocol.ConnectionID, bool) {
 				return protocol.ParseConnectionID([]byte{1, 2, 3, 4, 5, 6, 7, 8}), true
 			},
 			func(id pathID) { t.Fatal("didn't expect any connection ID to be retired") },
-			func() {},
+			func() { scheduled++ },
 		)
 
 		_, _, _, ok := pm.NextPathToProbe()
@@ -29,6 +30,7 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		enabledID := invalidPathID
 		p := pm.NewPath(tr1, time.Second, func(id pathID) { enabledID = id })
 		require.ErrorIs(t, p.Switch(), ErrPathNotValidated)
+		require.Zero(t, scheduled)
 
 		errChan := make(chan error, 1)
 		go func() { errChan <- p.Probe(context.Background()) }()
@@ -119,7 +121,9 @@ func TestPathManagerOutgoingPathProbing(t *testing.T) {
 		// now switch to the other path
 		_, _, ok = pm.ApplyPathChanges()
 		require.False(t, ok)
+		before := scheduled
 		require.NoError(t, p.Switch())
+		require.Equal(t, before+1, scheduled, "an idle connection needs a wakeup")
 		// the active path can't be closed
 		require.EqualError(t, p.Close(), "cannot close active path")
 		id, switchToTransport, ok := pm.ApplyPathChanges()

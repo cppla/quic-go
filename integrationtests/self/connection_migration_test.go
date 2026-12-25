@@ -181,7 +181,13 @@ func TestConnectionMigration(t *testing.T) {
 				}
 			}
 		}()
+		// With no outstanding packets the connection loop is asleep. The
+		// switch itself must wake it, before we send data or advance time.
+		synctest.Wait()
+		c1 := pc1.Stats().PacketsSent
 		require.NoError(t, path.Switch())
+		synctest.Wait()
+		require.Equal(t, pc2.LocalAddr(), conn.LocalAddr())
 		sendAndReceiveFile(t) // stream 10
 
 		// the old path is assigned its own tuple, and the default tuple now refers to the new path
@@ -193,8 +199,7 @@ func TestConnectionMigration(t *testing.T) {
 			tuples := assignedTuples(&serverEvents)
 			return len(tuples) >= 2 && slices.Equal([]string{"0", ""}, tuples[:2])
 		}, time.Second, 5*time.Millisecond)
-		c1 := packetsOnPath(pc1)
-		require.Equal(t, c1, packetsOnPath(pc1))
+		require.Equal(t, c1, pc1.Stats().PacketsSent)
 		require.Greater(t, packetsOnPath(pc2), c2)
 		require.Equal(t, tr2.Conn.LocalAddr(), conn.LocalAddr())
 
@@ -213,7 +218,10 @@ func TestConnectionMigration(t *testing.T) {
 		require.Equal(t, []string{"1"}, probeTuples(&serverEvents, ns))
 		time.Sleep(3 * rtt) // wait for ACKs
 		n = len(clientEvents.Events())
+		synctest.Wait()
 		require.NoError(t, path2.Switch())
+		synctest.Wait()
+		require.Equal(t, pc1.LocalAddr(), conn.LocalAddr())
 		sendAndReceiveFile(t) // stream 14
 		require.Equal(t, []string{"1", "0", "", "1", ""}, assignedTuples(&clientEvents))
 		require.Equal(t, []string{""}, sentTuples(n))
@@ -226,7 +234,10 @@ func TestConnectionMigration(t *testing.T) {
 		require.Equal(t, tr1.Conn.LocalAddr(), conn.LocalAddr())
 
 		// switch to the first path again, which doesn't require probing it again
+		synctest.Wait()
 		require.NoError(t, path.Switch())
+		synctest.Wait()
+		require.Equal(t, pc2.LocalAddr(), conn.LocalAddr())
 		sendAndReceiveFile(t) // stream 18
 		require.Equal(t, tr2.Conn.LocalAddr(), conn.LocalAddr())
 

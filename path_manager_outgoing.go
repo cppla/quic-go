@@ -66,8 +66,8 @@ func (p *Path) Probe(ctx context.Context) error {
 	}
 }
 
-// Switch switches the QUIC connection to this path.
-// It immediately stops sending on the old path, and sends on this new path.
+// Switch requests that the QUIC connection use this path.
+// The connection loop applies the change asynchronously, even when idle.
 // It is possible to switch back to the old path without probing it again, until it is closed.
 func (p *Path) Switch() error {
 	return p.pathManager.SwitchToPath(p.id)
@@ -176,6 +176,16 @@ func (pm *pathManagerOutgoing) removePathImpl(id pathID) error {
 }
 
 func (pm *pathManagerOutgoing) SwitchToPath(id pathID) error {
+	if err := pm.queuePathSwitch(id); err != nil {
+		return err
+	}
+	// An idle connection might have no further traffic to wake the run
+	// loop. Publish the switch before notifying it, as for path removal.
+	pm.scheduleSending()
+	return nil
+}
+
+func (pm *pathManagerOutgoing) queuePathSwitch(id pathID) error {
 	pm.mx.Lock()
 	defer pm.mx.Unlock()
 
