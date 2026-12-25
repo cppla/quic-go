@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/apernet/quic-go/internal/monotime"
@@ -126,5 +127,110 @@ func TestStreamCompletion(t *testing.T) {
 		completeWriteSide(t, str, mockCtrl, mockSender)
 		mockSender.EXPECT().onStreamCompleted(streamID)
 		completeReadSide(t, str, mockCtrl)
+	})
+}
+
+func TestStreamReadWithGracefulClose(t *testing.T) {
+	const code ApplicationErrorCode = 13
+	closeErr := &ApplicationError{Remote: true, ErrorCode: code}
+	newTestStream := func(t *testing.T) (*Stream, *MockStreamSender) {
+		t.Helper()
+		sender := NewMockStreamSender(gomock.NewController(t))
+		return newStream(t.Context(), 42, sender, newTestStreamFlowController(42)), sender
+	}
+
+	t.Run("reordered and partially read", func(t *testing.T) {
+		str, _ := newTestStream(t)
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Offset: 3, Data: []byte("bar"), Fin: true}, monotime.Now()))
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("foo")}, monotime.Now()))
+		buf := make([]byte, 7)
+		_, err := io.ReadFull(str, buf[:1])
+		require.NoError(t, err)
+		str.closeForShutdown(closeErr)
+		_, err = str.Read(buf)
+		require.ErrorIs(t, err, closeErr)
+		_, err = str.Peek(buf[:1])
+		require.ErrorIs(t, err, closeErr)
+		_, err = str.ReadWithGracefulClose(buf, 0)
+		require.ErrorIs(t, err, closeErr)
+		require.NoError(t, str.SetReadDeadline(time.Now().Add(-time.Second)))
+		_, err = str.ReadWithGracefulClose(buf, code)
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.NoError(t, str.SetReadDeadline(time.Time{}))
+		n, err := str.ReadWithGracefulClose(buf[:2], 0, code)
+		require.NoError(t, err)
+		require.Equal(t, "oo", string(buf[:n]))
+		n, err = str.ReadWithGracefulClose(buf, code)
+		require.ErrorIs(t, err, io.EOF)
+		require.Equal(t, "bar", string(buf[:n]))
+		n, err = str.ReadWithGracefulClose(buf, code)
+		require.ErrorIs(t, err, io.EOF)
+		require.Zero(t, n)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		frame wire.StreamFrame
+		err   error
+	}{
+		{"gap", wire.StreamFrame{Offset: 1, Data: []byte("b"), Fin: true}, closeErr},
+		{"missing FIN", wire.StreamFrame{Data: []byte("a")}, closeErr},
+		{"local", wire.StreamFrame{Data: []byte("a"), Fin: true}, &ApplicationError{ErrorCode: code}},
+		{"transport", wire.StreamFrame{Data: []byte("a"), Fin: true}, &TransportError{Remote: true, ErrorCode: NoError}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			str, _ := newTestStream(t)
+			require.NoError(t, str.handleStreamFrame(&tc.frame, monotime.Now()))
+			str.closeForShutdown(tc.err)
+			n, err := str.ReadWithGracefulClose(make([]byte, 8), 0, code)
+			require.ErrorIs(t, err, tc.err)
+			require.Zero(t, n)
+		})
+	}
+	t.Run("partial reset", func(t *testing.T) {
+		str, _ := newTestStream(t)
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("data")}, monotime.Now()))
+		require.NoError(t, str.handleResetStreamFrame(&wire.ResetStreamFrame{FinalSize: 4, ReliableSize: 2, ErrorCode: 5}, monotime.Now()))
+		str.closeForShutdown(closeErr)
+		n, err := str.ReadWithGracefulClose(make([]byte, 8), code)
+		require.ErrorIs(t, err, closeErr)
+		require.Zero(t, n)
+	})
+	t.Run("canceled", func(t *testing.T) {
+		str, sender := newTestStream(t)
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("data"), Fin: true}, monotime.Now()))
+		sender.EXPECT().onHasStreamControlFrame(str.StreamID(), str)
+		str.CancelRead(5)
+		str.closeForShutdown(closeErr)
+		n, err := str.ReadWithGracefulClose(make([]byte, 8), code)
+		require.ErrorIs(t, err, &StreamError{StreamID: str.StreamID(), ErrorCode: 5})
+		require.Zero(t, n)
+	})
+	t.Run("canceled after peer close", func(t *testing.T) {
+		str, _ := newTestStream(t)
+		require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("data"), Fin: true}, monotime.Now()))
+		str.closeForShutdown(closeErr)
+		buf := make([]byte, 4)
+		n, err := str.ReadWithGracefulClose(buf[:1], code)
+		require.NoError(t, err)
+		require.Equal(t, 1, n)
+		str.CancelRead(5)
+		n, err = str.ReadWithGracefulClose(buf, code)
+		require.ErrorIs(t, err, closeErr)
+		require.Zero(t, n)
+	})
+	t.Run("blocked on empty FIN", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			str, _ := newTestStream(t)
+			done := make(chan error, 1)
+			go func() {
+				_, err := str.ReadWithGracefulClose(make([]byte, 1), code)
+				done <- err
+			}()
+			synctest.Wait()
+			require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Fin: true}, monotime.Now()))
+			str.closeForShutdown(closeErr)
+			require.ErrorIs(t, <-done, io.EOF)
+		})
 	})
 }

@@ -3,6 +3,7 @@ package quic
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -133,8 +134,17 @@ func (s *ReceiveStream) unlockRead() {
 // Read can be made to time out using [ReceiveStream.SetReadDeadline].
 // If the stream was canceled, the error is a [StreamError].
 func (s *ReceiveStream) Read(p []byte) (int, error) {
+	return s.read(p, nil)
+}
+
+func (s *ReceiveStream) read(p []byte, gracefulCodes []ApplicationErrorCode) (int, error) {
 	s.lockRead()
-	queuedStreamWindowUpdate, queuedConnWindowUpdate, n, err := s.readImpl(p)
+	queuedStreamWindowUpdate, queuedConnWindowUpdate, n, err := s.readImpl(p, gracefulCodes)
+	if s.closeForShutdownErr != nil {
+		// No stream completion or flow control callbacks after shutdown.
+		s.unlockRead()
+		return n, err
+	}
 	completed := s.isNewlyCompleted()
 	s.unlockRead()
 
@@ -180,7 +190,16 @@ func (s *ReceiveStream) isNewlyCompleted() bool {
 	return false
 }
 
-func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnWindowUpdate bool, _ int, _ error) {
+// FIN can arrive before earlier stream data. Never treat a gap or a reset
+// (including RESET_STREAM_AT with a reliable prefix) as a clean EOF.
+func (s *ReceiveStream) canDrainAfterClose(codes []ApplicationErrorCode) bool {
+	err, ok := s.closeForShutdownErr.(*ApplicationError)
+	return ok && err.Remote && slices.Contains(codes, err.ErrorCode) &&
+		!s.cancelledLocally && !s.cancelledRemotely && s.finalOffset != protocol.MaxByteCount &&
+		s.frameQueue.receivedThrough(s.finalOffset)
+}
+
+func (s *ReceiveStream) readImpl(p []byte, gracefulCodes []ApplicationErrorCode) (hasStreamWindowUpdate bool, hasConnWindowUpdate bool, _ int, _ error) {
 	if s.currentFrameIsLast && s.currentFrame == nil {
 		s.errorRead = true
 		return false, false, 0, io.EOF
@@ -189,7 +208,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 		s.errorRead = true
 		return false, false, 0, s.cancelErr
 	}
-	if s.closeForShutdownErr != nil {
+	if s.closeForShutdownErr != nil && !s.canDrainAfterClose(gracefulCodes) {
 		return false, false, 0, s.closeForShutdownErr
 	}
 
@@ -200,7 +219,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 			s.dequeueNextFrame()
 		}
 		if s.currentFrame == nil && bytesRead > 0 {
-			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
+			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, nil
 		}
 
 		for {
@@ -209,7 +228,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 				s.errorRead = true
 				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
 			}
-			if s.closeForShutdownErr != nil {
+			if s.closeForShutdownErr != nil && !s.canDrainAfterClose(gracefulCodes) {
 				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
 			}
 
@@ -251,7 +270,7 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 
 		// when a RESET_STREAM was received, the flow controller was already
 		// informed about the final offset for this stream
-		if !s.isRemoteCancellationEffective() {
+		if s.closeForShutdownErr == nil && !s.isRemoteCancellationEffective() {
 			hasStream, hasConn := s.flowController.AddBytesRead(protocol.ByteCount(m))
 			if hasStream {
 				s.queuedMaxStreamData = true
@@ -436,6 +455,13 @@ func (s *ReceiveStream) dequeueNextFrame() {
 // When called multiple times or after [ReceiveStream.Read] returns [io.EOF], it is a no-op.
 func (s *ReceiveStream) CancelRead(errorCode StreamErrorCode) {
 	s.mutex.Lock()
+	if s.closeForShutdownErr != nil {
+		// No peer to notify. Stop any pending drain without replacing the
+		// connection error or issuing flow control updates.
+		s.discardReadBuffers()
+		s.mutex.Unlock()
+		return
+	}
 	queuedNewControlFrame := s.cancelReadImpl(errorCode)
 	completed := s.isNewlyCompleted()
 	// Return credit before scheduling STOP_SENDING. After RESET_STREAM_AT
@@ -455,9 +481,6 @@ func (s *ReceiveStream) CancelRead(errorCode StreamErrorCode) {
 
 func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNewControlFrame bool) {
 	if s.cancelledLocally { // duplicate call to CancelRead
-		return false
-	}
-	if s.closeForShutdownErr != nil {
 		return false
 	}
 	s.cancelledLocally = true
@@ -625,7 +648,8 @@ func (s *ReceiveStream) SetReadDeadline(t time.Time) error {
 }
 
 // CloseForShutdown closes a stream abruptly.
-// It makes Read unblock (and return the error) immediately.
+// It unblocks Read immediately. Only an explicitly requested drain of a
+// fully received FIN can still deliver buffered data.
 // The peer will NOT be informed about this: the stream is closed without sending a FIN or RESET.
 func (s *ReceiveStream) closeForShutdown(err error) {
 	s.mutex.Lock()

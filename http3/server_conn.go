@@ -186,7 +186,7 @@ func (c *RawServerConn) handleRequestStream(str *stateTrackingStream) {
 
 	// Only DATA frames are allowed after a CONNECT request (RFC 9114, Section 4.4).
 	if req.Method == http.MethodConnect {
-		hstr.rejectTrailer()
+		hstr.markConnect()
 	}
 	// HTTP Datagrams received for a request without datagram semantics abort the request (RFC 9297, Section 2).
 	// Only Extended CONNECT requests can define such semantics.

@@ -1194,3 +1194,73 @@ func TestClientConnectionClosedAfterHandshake(t *testing.T) {
 	var unusable *errConnUnusable
 	require.ErrorAs(t, err, &unusable)
 }
+
+// A CONNECT peer can retire the connection as soon as its FIN is acknowledged.
+// Acknowledgment doesn't imply that the application has read the response yet.
+func TestClientConnectBufferedFINOnPeerClose(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		status       int
+		code         ErrCode
+		want         string
+		truncated    bool
+	}{
+		{name: "zero", method: http.MethodConnect, status: 200, want: "fixtail"},
+		{name: "no error", method: http.MethodConnect, status: 200, code: ErrCodeNoError, want: "fixtail"},
+		{name: "truncated DATA", method: http.MethodConnect, status: 200, code: ErrCodeNoError, want: "fixtai", truncated: true},
+		{name: "application error", method: http.MethodConnect, status: 200, code: ErrCodeInternalError},
+		{name: "rejected", method: http.MethodConnect, status: 403, code: ErrCodeNoError},
+		{name: "ordinary response", method: http.MethodGet, status: 200, code: ErrCodeNoError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(3*time.Second))
+			defer cancel()
+			client, server := newConnPair(t)
+			req := httptest.NewRequestWithContext(ctx, tc.method, "https://example.org", nil)
+			str, err := (&Transport{}).NewClientConn(client).OpenRequestStream(ctx)
+			require.NoError(t, err)
+			deadline, _ := ctx.Deadline()
+			require.NoError(t, str.SetDeadline(deadline))
+			require.NoError(t, str.SendRequestHeader(req))
+			require.NoError(t, str.Close())
+			peer, err := server.AcceptStream(ctx)
+			require.NoError(t, err)
+			require.NoError(t, peer.SetDeadline(deadline))
+			decodeHeader(t, peer)
+			data := append(getDataFrame([]byte("prefix")), getDataFrame([]byte("tail"))...)
+			if tc.truncated {
+				data = data[:len(data)-1]
+			}
+			_, err = peer.Write(append(encodeResponse(t, tc.status), data...))
+			require.NoError(t, err)
+			require.NoError(t, peer.Close())
+			resp, err := str.ReadResponse()
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			// Wait for all bytes including FIN without consuming either DATA frame.
+			n, err := str.str.QUICStream().Peek(make([]byte, len(data)+1))
+			require.ErrorIs(t, err, io.EOF)
+			require.Equal(t, len(data), n)
+			prefix := make([]byte, 3)
+			_, err = io.ReadFull(resp.Body, prefix)
+			require.NoError(t, err)
+			require.Equal(t, "pre", string(prefix))
+			require.NoError(t, server.CloseWithError(quic.ApplicationErrorCode(tc.code), ""))
+			select {
+			case <-client.Context().Done():
+			case <-ctx.Done():
+				t.Fatal("peer close not received")
+			}
+			got, err := io.ReadAll(resp.Body)
+			switch {
+			case tc.truncated:
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			case tc.want == "":
+				require.ErrorIs(t, err, &Error{Remote: true, ErrorCode: tc.code})
+			default:
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, string(got))
+		})
+	}
+}

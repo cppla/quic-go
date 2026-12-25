@@ -65,7 +65,11 @@ APIs remain independent of the upstream tag.
   `Server.ManualHTTPStreamFlush`, flush explicitly using
   `http.NewResponseController(w).Flush()` and check the result before sending
   tunnel data. Successful CONNECT responses omit `Content-Length`. A clean
-  response FIN can leave a request upload open.
+  response FIN can leave a request upload open. On a peer close with
+  H3_NO_ERROR or code zero, a CONNECT reader can finish consuming DATA if
+  QUIC already received every byte through FIN. Missing data, resets and
+  other connection errors still fail. The raw QUIC API keeps its usual
+  shutdown behavior unless a caller opts in with `Stream.ReadWithGracefulClose`.
 - qlog now uses the upstream `quic-16` and `http3-16` event schemas. Update
   filters such as `transport:packet_sent` to `quic:packet_sent`. Check the
   new loss-timer events, tuple fields and numeric HTTP/3 settings if you

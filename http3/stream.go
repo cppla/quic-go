@@ -277,9 +277,13 @@ func (s *Stream) readResponseHeader() (*http.Response, error) {
 	return rsp, nil
 }
 
-// rejectTrailer makes Read treat a HEADERS frame as a connection error of type H3_FRAME_UNEXPECTED.
-func (s *Stream) rejectTrailer() {
+// markConnect switches from reading headers to tunnel DATA frames. Do this
+// before handing the stream to a body reader, on both client and server.
+func (s *Stream) markConnect() {
 	s.onlyData = true
+	if str, ok := s.datagramStream.(*stateTrackingStream); ok {
+		str.connect = true
+	}
 }
 
 // receivedTrailer returns the trailer section, or nil if none was received.
@@ -723,7 +727,7 @@ func (s *RequestStream) ReadResponse() (*http.Response, error) {
 	// Its Content-Length must be ignored, see section 9.3.6 of RFC 9110.
 	if isSuccessfulConnect {
 		contentLength = -1
-		s.str.rejectTrailer()
+		s.str.markConnect()
 	}
 	respBody := newResponseBody(s.str, contentLength, &res.Trailer, s.reqDone)
 

@@ -27,6 +27,7 @@ type stateTrackingStream struct {
 	queue        [][]byte // TODO: use a ring buffer
 
 	mx                sync.Mutex
+	connect           bool // set before the first CONNECT body read
 	sendStreamDone    bool
 	recvErr           error
 	datagramsRejected bool
@@ -115,7 +116,15 @@ func (s *stateTrackingStream) CancelRead(e quic.StreamErrorCode) {
 }
 
 func (s *stateTrackingStream) Read(b []byte) (int, error) {
-	n, err := s.Stream.Read(b)
+	var n int
+	var err error
+	if s.connect {
+		// The peer may retire an acknowledged tunnel before the final DATA
+		// frames have been consumed. Older peers also use code zero.
+		n, err = s.ReadWithGracefulClose(b, 0, quic.ApplicationErrorCode(ErrCodeNoError))
+	} else {
+		n, err = s.Stream.Read(b)
+	}
 	if err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
 		s.closeReceive(err)
 	}

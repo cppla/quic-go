@@ -236,6 +236,15 @@ func (s *frameSorter) ReadPos() protocol.ByteCount {
 	return s.readPos
 }
 
+// receivedThrough includes bytes that have already been popped.
+func (s *frameSorter) receivedThrough(end protocol.ByteCount) bool {
+	if s.gapTree == nil { // discarded by CancelRead
+		return false
+	}
+	firstGap := s.gapTree.Head()
+	return firstGap == nil || firstGap.Start >= end
+}
+
 // HasMoreData reports whether data is queued at any offset.
 func (s *frameSorter) HasMoreData() bool {
 	return len(s.queue) > 0

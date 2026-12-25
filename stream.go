@@ -127,6 +127,15 @@ func (s *Stream) Read(p []byte) (int, error) {
 	return s.receiveStr.Read(p)
 }
 
+// ReadWithGracefulClose is like Read, except that after a peer application
+// close with one of the specified codes, it can still return buffered bytes
+// and EOF if the entire stream through FIN was received. This doesn't apply
+// to resets, local shutdown or incomplete streams. Deadlines still apply.
+// The exception applies only to this call, not to subsequent Read or Peek calls.
+func (s *Stream) ReadWithGracefulClose(p []byte, codes ...ApplicationErrorCode) (int, error) {
+	return s.receiveStr.read(p, codes)
+}
+
 // Peek fills b with stream data, without consuming the stream data.
 // It blocks until len(b) bytes are available, or an error occurs.
 // It respects the stream deadline set by [Stream.SetReadDeadline].
@@ -254,7 +263,7 @@ func (s *Stream) SetDeadline(t time.Time) error {
 }
 
 // CloseForShutdown closes a stream abruptly.
-// It makes Read and Write unblock (and return the error) immediately.
+// It unblocks Read and Write immediately. See also [Stream.ReadWithGracefulClose].
 // The peer will NOT be informed about this: the stream is closed without sending a FIN or RST.
 func (s *Stream) closeForShutdown(err error) {
 	s.sendStr.closeForShutdown(err)
