@@ -16,6 +16,12 @@ type packetWithDeliveryTime struct {
 type LinkSettings struct {
 	// MTU (Maximum Transmission Unit) specifies the maximum packet size in bytes
 	MTU int
+	// Bandwidth in bits per second.
+	// Packets wait in a CoDel queue (RFC 8289) that marks ECN-capable packets and drops others.
+	// Zero means infinite bandwidth and no queuing.
+	Bandwidth int
+	// DualPI2 replaces the CoDel queue with a DualPI2 queue (RFC 9332).
+	DualPI2 bool
 }
 
 // SimulatedLink simulates a bidirectional network link with variable latency and MTU constraints
@@ -26,6 +32,9 @@ type SimulatedLink struct {
 	// Queues for packet delivery timing
 	downstreamQueue *queue
 	upstreamQueue   *queue
+	// nil if the bandwidth is infinite
+	downstreamBottleneck *bottleneck
+	upstreamBottleneck   *bottleneck
 
 	// Configuration for link characteristics
 	UplinkSettings   LinkSettings
@@ -64,12 +73,26 @@ func (l *SimulatedLink) Start() {
 
 	l.downstreamQueue = newQueue()
 	l.upstreamQueue = newQueue()
+	if l.DownlinkSettings.Bandwidth > 0 {
+		l.downstreamBottleneck = newBottleneck(l.DownlinkSettings, l.enqueueDownstream)
+		l.wg.Go(l.downstreamBottleneck.Run)
+	}
+	if l.UplinkSettings.Bandwidth > 0 {
+		l.upstreamBottleneck = newBottleneck(l.UplinkSettings, l.enqueueUpstream)
+		l.wg.Go(l.upstreamBottleneck.Run)
+	}
 
 	l.wg.Go(func() { l.backgroundDownlink() })
 	l.wg.Go(func() { l.backgroundUplink() })
 }
 
 func (l *SimulatedLink) Close() error {
+	if l.downstreamBottleneck != nil {
+		l.downstreamBottleneck.Close()
+	}
+	if l.upstreamBottleneck != nil {
+		l.upstreamBottleneck.Close()
+	}
 	l.downstreamQueue.Close()
 	l.upstreamQueue.Close()
 	l.wg.Wait()
@@ -110,16 +133,20 @@ func (l *SimulatedLink) SendPacket(p Packet) error {
 		return nil
 	}
 
-	// Uplink has no latency - packets are delivered immediately
-	deliveryTime := time.Now()
+	if l.upstreamBottleneck != nil {
+		l.upstreamBottleneck.Enqueue(p)
+		return nil
+	}
+	l.enqueueUpstream(p)
+	return nil
+}
 
-	// Enqueue packet with delivery time
+func (l *SimulatedLink) enqueueUpstream(p Packet) {
+	// Uplink has no latency
 	l.upstreamQueue.Enqueue(&packetWithDeliveryTime{
 		Packet:       p,
-		DeliveryTime: deliveryTime,
+		DeliveryTime: time.Now(),
 	})
-
-	return nil
 }
 
 func (l *SimulatedLink) RecvPacket(p Packet) {
@@ -128,6 +155,14 @@ func (l *SimulatedLink) RecvPacket(p Packet) {
 		return
 	}
 
+	if l.downstreamBottleneck != nil {
+		l.downstreamBottleneck.Enqueue(p)
+		return
+	}
+	l.enqueueDownstream(p)
+}
+
+func (l *SimulatedLink) enqueueDownstream(p Packet) {
 	// Calculate delivery time based on downlink latency
 	var latency time.Duration
 	if l.LatencyFunc != nil {
@@ -135,11 +170,8 @@ func (l *SimulatedLink) RecvPacket(p Packet) {
 	} else {
 		latency = l.Latency
 	}
-	deliveryTime := time.Now().Add(latency)
-
-	// Enqueue packet with delivery time
 	l.downstreamQueue.Enqueue(&packetWithDeliveryTime{
 		Packet:       p,
-		DeliveryTime: deliveryTime,
+		DeliveryTime: time.Now().Add(latency),
 	})
 }

@@ -40,14 +40,14 @@ const (
 // from the first packet alone, nor assume CRYPTO offsets arrive in order.
 // Zero means the data fits in one packet and no split is needed.
 //
-// pending is the number of bytes queued, offset the crypto stream offset they
-// start at, and available the payload space of a packet.
-func chromeCryptoSplit(pending, offset, available protocol.ByteCount, rand func(int) int) (first, last protocol.ByteCount) {
+// The caller only splits the first flight at CRYPTO offset zero.
+// pending is the number of queued bytes and available the packet payload budget.
+func chromeCryptoSplit(pending, available protocol.ByteCount, rand func(int) int) (first, last protocol.ByteCount) {
 	if pending <= 0 || available <= 0 {
 		return 0, 0
 	}
 	// Ceiling on one frame header over the whole range, used to reserve space.
-	minFrame := cryptoFrameHeaderLen(offset+pending-1, pending)
+	minFrame := cryptoFrameHeaderLen(pending-1, pending)
 	if available < 2*minFrame {
 		return 0, 0
 	}

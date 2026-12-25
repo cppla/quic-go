@@ -13,6 +13,7 @@ import (
 	"github.com/apernet/quic-go/internal/monotime"
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/qerr"
+	"github.com/apernet/quic-go/internal/udp"
 	"github.com/apernet/quic-go/internal/utils"
 	"github.com/apernet/quic-go/internal/wire"
 	"github.com/apernet/quic-go/qlog"
@@ -34,6 +35,20 @@ type packetHandler interface {
 	destroy(error)
 	closeWithTransportError(qerr.TransportErrorCode)
 }
+
+const (
+	// max0RTTQueueingDuration is the maximum time that we store 0-RTT packets in order to wait for the corresponding Initial to be received.
+	max0RTTQueueingDuration = 100 * time.Millisecond
+
+	// max0RTTQueues is the maximum number of connections that we buffer 0-RTT packets for.
+	max0RTTQueues = 32
+
+	// max0RTTQueueLen is the maximum number of 0-RTT packets that we buffer for each connection.
+	// When a new connection is created, all buffered packets are passed to the connection immediately.
+	// To avoid blocking, this value has to be smaller than MaxConnUnprocessedPackets.
+	// To avoid packets being dropped as undecryptable by the connection, this value has to be smaller than MaxUndecryptablePackets.
+	max0RTTQueueLen = 31
+)
 
 type zeroRTTQueue struct {
 	packets    []receivedPacket
@@ -61,11 +76,11 @@ func populateServerConfig(conf *Config) serverConfig {
 // its entirety. Use the client's Initial datagram as a conservative upper
 // bound for the default starting size. The listener is shared by all peers.
 func (c serverConfig) forInitial(size protocol.ByteCount) *Config {
-	if !c.autoPacketSize || size >= protocol.ByteCount(c.InitialPacketSize) {
+	if !c.autoPacketSize || size >= c.initialPacketSize() {
 		return c.Config
 	}
 	conf := c.Clone()
-	conf.InitialPacketSize = uint16(max(size, protocol.MinInitialPacketSize))
+	conf.initialPacketSizeHint = uint16(max(size, protocol.MinInitialPacketSize))
 	return conf
 }
 
@@ -78,7 +93,7 @@ type baseServer struct {
 	tlsConf *tls.Config
 	config  serverConfig
 
-	conn rawConn
+	conn udp.Conn
 
 	tokenGenerator *handshake.TokenGenerator
 	maxTokenAge    time.Duration
@@ -101,7 +116,7 @@ type baseServer struct {
 		sendConn,
 		connRunner,
 		protocol.ConnectionID, /* original dest connection ID */
-		*protocol.ConnectionID, /* retry src connection ID */
+		protocol.ConnectionID, /* retry src connection ID */
 		protocol.ConnectionID, /* client dest connection ID */
 		protocol.ConnectionID, /* destination connection ID */
 		protocol.ConnectionID, /* source connection ID */
@@ -249,7 +264,6 @@ func listenUDP(addr string) (*net.UDPConn, error) {
 // This is a convenience function. More advanced use cases should instantiate a [Transport],
 // which offers configuration options for a more fine-grained control of the connection establishment,
 // including reusing the underlying UDP socket for outgoing QUIC connections.
-// When closing a listener created with Listen, all established QUIC connections will be closed immediately.
 func Listen(conn net.PacketConn, tlsConf *tls.Config, config *Config) (*Listener, error) {
 	tr := &Transport{Conn: conn, isSingleUse: true}
 	return tr.Listen(tlsConf, config)
@@ -262,7 +276,7 @@ func ListenEarly(conn net.PacketConn, tlsConf *tls.Config, config *Config) (*Ear
 }
 
 func newServer(
-	conn rawConn,
+	conn udp.Conn,
 	tr *packetHandlerMap,
 	connIDGenerator ConnectionIDGenerator,
 	statelessResetter *statelessResetter,
@@ -425,7 +439,7 @@ func (s *baseServer) handlePacket(p receivedPacket) {
 		s.logger.Debugf("Dropping packet from %s (%d bytes). Server receive queue full.", p.remoteAddr, p.Size())
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropDOSPrevention,
 			})
 		}
@@ -441,8 +455,8 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		s.logger.Debugf("Dropping Version Negotiation packet.")
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
-				Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeVersionNegotiation},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Header:  qlog.PacketHeader{PacketNumber: protocol.InvalidPacketNumber, PacketType: qlog.PacketTypeVersionNegotiation},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnexpectedPacket,
 			})
 		}
@@ -458,7 +472,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		s.logger.Debugf("Dropping a packet with an unknown version")
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnexpectedPacket,
 			})
 		}
@@ -469,9 +483,9 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 		if s.disableVersionNegotiation {
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
-					Header:  qlog.PacketHeader{Version: v},
-					Raw:     qlog.RawInfo{Length: int(p.Size())},
-					Trigger: qlog.PacketDropUnexpectedVersion,
+					Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeUnknown, PacketNumber: protocol.InvalidPacketNumber, Version: v},
+					Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+					Trigger: qlog.PacketDropUnsupportedVersion,
 				})
 			}
 			return false
@@ -481,9 +495,9 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 			s.logger.Debugf("Dropping a packet with an unsupported version number %d that is too small (%d bytes)", v, p.Size())
 			if s.qlogger != nil {
 				s.qlogger.RecordEvent(qlog.PacketDropped{
-					Header:  qlog.PacketHeader{Version: v},
-					Raw:     qlog.RawInfo{Length: int(p.Size())},
-					Trigger: qlog.PacketDropUnexpectedPacket,
+					Header:  qlog.PacketHeader{PacketType: qlog.PacketTypeUnknown, PacketNumber: protocol.InvalidPacketNumber, Version: v},
+					Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
+					Trigger: qlog.PacketDropUnsupportedVersion,
 				})
 			}
 			return false
@@ -499,7 +513,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 						PacketType:   qlog.PacketType0RTT,
 						PacketNumber: protocol.InvalidPacketNumber,
 					},
-					Raw:     qlog.RawInfo{Length: int(p.Size())},
+					Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropUnexpectedPacket,
 				})
 			}
@@ -514,7 +528,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 	if err != nil {
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropHeaderParseError,
 			})
 		}
@@ -530,7 +544,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 					PacketNumber: protocol.InvalidPacketNumber,
 					Version:      v,
 				},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnexpectedPacket,
 			})
 		}
@@ -560,7 +574,7 @@ func (s *baseServer) handlePacketImpl(p receivedPacket) bool /* is the buffer st
 					PacketNumber: protocol.InvalidPacketNumber,
 					Version:      v,
 				},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnexpectedPacket,
 			})
 		}
@@ -588,7 +602,7 @@ func (s *baseServer) handle0RTTPacket(p receivedPacket) bool {
 					PacketNumber: protocol.InvalidPacketNumber,
 					Version:      v,
 				},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropHeaderParseError,
 			})
 		}
@@ -602,7 +616,7 @@ func (s *baseServer) handle0RTTPacket(p receivedPacket) bool {
 	}
 
 	if q, ok := s.zeroRTTQueues[connID]; ok {
-		if len(q.packets) >= protocol.Max0RTTQueueLen {
+		if len(q.packets) >= max0RTTQueueLen {
 			if s.qlogger != nil {
 				v, _ := wire.ParseVersion(p.data)
 				s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -611,7 +625,7 @@ func (s *baseServer) handle0RTTPacket(p receivedPacket) bool {
 						PacketNumber: protocol.InvalidPacketNumber,
 						Version:      v,
 					},
-					Raw:     qlog.RawInfo{Length: int(p.Size())},
+					Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropDOSPrevention,
 				})
 			}
@@ -621,7 +635,7 @@ func (s *baseServer) handle0RTTPacket(p receivedPacket) bool {
 		return true
 	}
 
-	if len(s.zeroRTTQueues) >= protocol.Max0RTTQueues {
+	if len(s.zeroRTTQueues) >= max0RTTQueues {
 		if s.qlogger != nil {
 			v, _ := wire.ParseVersion(p.data)
 			s.qlogger.RecordEvent(qlog.PacketDropped{
@@ -630,7 +644,7 @@ func (s *baseServer) handle0RTTPacket(p receivedPacket) bool {
 					PacketNumber: protocol.InvalidPacketNumber,
 					Version:      v,
 				},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropDOSPrevention,
 			})
 		}
@@ -638,7 +652,7 @@ func (s *baseServer) handle0RTTPacket(p receivedPacket) bool {
 	}
 	queue := &zeroRTTQueue{packets: make([]receivedPacket, 1, 8)}
 	queue.packets[0] = p
-	expiration := p.rcvTime.Add(protocol.Max0RTTQueueingDuration)
+	expiration := p.rcvTime.Add(max0RTTQueueingDuration)
 	queue.expiration = expiration
 	if s.nextZeroRTTCleanup.IsZero() || s.nextZeroRTTCleanup.After(expiration) {
 		s.nextZeroRTTCleanup = expiration
@@ -667,7 +681,7 @@ func (s *baseServer) cleanupZeroRTTQueues(now monotime.Time) {
 						PacketNumber: protocol.InvalidPacketNumber,
 						Version:      v,
 					},
-					Raw:     qlog.RawInfo{Length: int(p.Size())},
+					Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 					Trigger: qlog.PacketDropDOSPrevention,
 				})
 			}
@@ -683,13 +697,17 @@ func (s *baseServer) cleanupZeroRTTQueues(now monotime.Time) {
 
 // validateToken returns false if:
 //   - address is invalid
+//   - token was issued for a different QUIC version
 //   - token is expired
 //   - token is null
-func (s *baseServer) validateToken(token *handshake.Token, addr net.Addr) bool {
+func (s *baseServer) validateToken(token *handshake.Token, addr net.Addr, v protocol.Version) bool {
 	if token == nil {
 		return false
 	}
 	if !token.ValidateRemoteAddr(addr) {
+		return false
+	}
+	if token.Version != v {
 		return false
 	}
 	if !token.IsRetryToken && time.Since(token.SentTime) > s.maxTokenAge {
@@ -710,7 +728,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 					PacketNumber: protocol.InvalidPacketNumber,
 					Version:      hdr.Version,
 				},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnexpectedPacket,
 			})
 		}
@@ -728,7 +746,7 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 
 	var (
 		token              *handshake.Token
-		retrySrcConnID     *protocol.ConnectionID
+		retrySrcConnID     protocol.ConnectionID
 		clientAddrVerified bool
 	)
 	origDestConnID := hdr.DestConnectionID
@@ -737,13 +755,13 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 		if err == nil {
 			if tok.IsRetryToken {
 				origDestConnID = tok.OriginalDestConnectionID
-				retrySrcConnID = &tok.RetrySrcConnectionID
+				retrySrcConnID = tok.RetrySrcConnectionID
 			}
 			token = tok
 		}
 	}
 	if token != nil {
-		clientAddrVerified = s.validateToken(token, p.remoteAddr)
+		clientAddrVerified = s.validateToken(token, p.remoteAddr, hdr.Version)
 		if !clientAddrVerified {
 			// For invalid and expired non-retry tokens, we don't send an INVALID_TOKEN error.
 			// We just ignore them, and act as if there was no token on this packet at all.
@@ -796,6 +814,8 @@ func (s *baseServer) handleInitialImpl(p receivedPacket, hdr *wire.Header) error
 			return nil
 		}
 		selected = populateServerConfig(conf)
+		// Version negotiation and acceptance use the listener's versions.
+		selected.Versions = s.config.Versions
 	}
 	config := selected.forInitial(p.Size())
 
@@ -939,7 +959,7 @@ func (s *baseServer) sendRetryPacket(p rejectedPacket) error {
 	if err != nil {
 		return err
 	}
-	token, err := s.tokenGenerator.NewRetryToken(p.remoteAddr, hdr.DestConnectionID, srcConnID)
+	token, err := s.tokenGenerator.NewRetryToken(p.remoteAddr, hdr.DestConnectionID, srcConnID, hdr.Version)
 	if err != nil {
 		return err
 	}
@@ -955,7 +975,7 @@ func (s *baseServer) sendRetryPacket(p rejectedPacket) error {
 		replyHdr.Log(s.logger)
 	}
 
-	buf := getPacketBuffer()
+	buf := udp.GetPacketBuffer()
 	defer buf.Release()
 	buf.Data, err = replyHdr.Append(buf.Data, hdr.Version)
 	if err != nil {
@@ -975,7 +995,7 @@ func (s *baseServer) sendRetryPacket(p rejectedPacket) error {
 			},
 			Raw: qlog.RawInfo{
 				Length:        len(buf.Data),
-				PayloadLength: int(replyHdr.Length),
+				PayloadLength: qlog.OmitLength,
 			},
 		})
 	}
@@ -1001,7 +1021,7 @@ func (s *baseServer) maybeSendInvalidToken(p rejectedPacket) {
 					PacketType:   qlog.PacketTypeInitial,
 					PacketNumber: protocol.InvalidPacketNumber,
 				},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropHeaderParseError,
 			})
 		}
@@ -1016,7 +1036,7 @@ func (s *baseServer) maybeSendInvalidToken(p rejectedPacket) {
 					PacketNumber: protocol.InvalidPacketNumber,
 					Version:      hdr.Version,
 				},
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropPayloadDecryptError,
 			})
 		}
@@ -1039,8 +1059,8 @@ func (s *baseServer) sendConnectionRefused(p rejectedPacket) {
 }
 
 // sendError sends the error as a response to the packet received with header hdr
-func (s *baseServer) sendError(remoteAddr net.Addr, hdr *wire.Header, sealer handshake.LongHeaderSealer, errorCode qerr.TransportErrorCode, info packetInfo) error {
-	b := getPacketBuffer()
+func (s *baseServer) sendError(remoteAddr net.Addr, hdr *wire.Header, sealer handshake.LongHeaderSealer, errorCode qerr.TransportErrorCode, info udp.PacketInfo) error {
+	b := udp.GetPacketBuffer()
 	defer b.Release()
 
 	ccf := &wire.ConnectionCloseFrame{ErrorCode: uint64(errorCode)}
@@ -1087,7 +1107,7 @@ func (s *baseServer) sendError(remoteAddr net.Addr, hdr *wire.Header, sealer han
 			},
 			Raw: qlog.RawInfo{
 				Length:        len(b.Data),
-				PayloadLength: int(replyHdr.Length),
+				PayloadLength: int(ccf.Length(hdr.Version)),
 			},
 			Frames: []qlog.Frame{{Frame: ccf}},
 		})
@@ -1120,7 +1140,7 @@ func (s *baseServer) maybeSendVersionNegotiationPacket(p receivedPacket) {
 		s.logger.Debugf("Dropping a packet with an unknown version for which we failed to parse connection IDs")
 		if s.qlogger != nil {
 			s.qlogger.RecordEvent(qlog.PacketDropped{
-				Raw:     qlog.RawInfo{Length: int(p.Size())},
+				Raw:     qlog.RawInfo{Length: int(p.Size()), PayloadLength: qlog.OmitLength},
 				Trigger: qlog.PacketDropUnexpectedPacket,
 			})
 		}
@@ -1129,14 +1149,15 @@ func (s *baseServer) maybeSendVersionNegotiationPacket(p receivedPacket) {
 
 	s.logger.Debugf("Client offered version %s, sending Version Negotiation", v)
 
-	data := wire.ComposeVersionNegotiation(dest, src, s.config.Versions)
+	versions := protocol.GetGreasedVersions(s.config.Versions)
+	data := wire.ComposeVersionNegotiation(dest, src, versions)
 	if s.qlogger != nil {
 		s.qlogger.RecordEvent(qlog.VersionNegotiationSent{
 			Header: qlog.PacketHeaderVersionNegotiation{
 				SrcConnectionID:  src,
 				DestConnectionID: dest,
 			},
-			SupportedVersions: s.config.Versions,
+			SupportedVersions: versions,
 		})
 	}
 	if _, err := s.conn.WritePacket(data, p.remoteAddr, p.info.OOB(), 0, protocol.ECNUnsupported); err != nil {

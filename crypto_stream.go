@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/apernet/quic-go/internal/ackhandler"
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/qerr"
 	"github.com/apernet/quic-go/internal/wire"
@@ -29,6 +30,8 @@ type baseCryptoStream struct {
 	// retain that already-sent gap even if a later handshake flight is queued.
 	sentTailStart protocol.ByteCount
 	sentTailEnd   protocol.ByteCount
+
+	retransmissions []*wire.CryptoFrame // lost frames, sent before new data
 }
 
 func newCryptoStream() *cryptoStream {
@@ -37,10 +40,10 @@ func newCryptoStream() *cryptoStream {
 
 func (s *baseCryptoStream) HandleCryptoFrame(f *wire.CryptoFrame) error {
 	highestOffset := f.Offset + protocol.ByteCount(len(f.Data))
-	if maxOffset := highestOffset; maxOffset > protocol.MaxCryptoStreamOffset {
+	if maxOffset := s.queue.ReadPos() + protocol.MaxCryptoStreamBufferSize; highestOffset > maxOffset {
 		return &qerr.TransportError{
 			ErrorCode:    qerr.CryptoBufferExceeded,
-			ErrorMessage: fmt.Sprintf("received invalid offset %d on crypto stream, maximum allowed %d", maxOffset, protocol.MaxCryptoStreamOffset),
+			ErrorMessage: fmt.Sprintf("received offset %d on crypto stream, maximum allowed %d", highestOffset, maxOffset),
 		}
 	}
 	if s.finished {
@@ -83,7 +86,32 @@ func (s *baseCryptoStream) Write(p []byte) (int, error) {
 }
 
 func (s *baseCryptoStream) HasData() bool {
-	return len(s.writeBuf) > 0
+	return len(s.retransmissions) > 0 || len(s.writeBuf) > 0
+}
+
+// popFrame returns lost frames before new data.
+func (s *baseCryptoStream) popFrame(
+	maxLen protocol.ByteCount,
+	v protocol.Version,
+	popNewFrame func(protocol.ByteCount) *wire.CryptoFrame,
+) (ackhandler.Frame, bool) {
+	var f *wire.CryptoFrame
+	if len(s.retransmissions) > 0 {
+		newFrame, needsSplit := s.retransmissions[0].MaybeSplitOffFrame(maxLen, v)
+		if needsSplit {
+			f = newFrame // nil if nothing fits
+		} else {
+			f = s.retransmissions[0]
+			s.retransmissions = s.retransmissions[1:]
+		}
+	}
+	if f == nil {
+		f = popNewFrame(maxLen)
+	}
+	if f == nil {
+		return ackhandler.Frame{}, false
+	}
+	return ackhandler.Frame{Frame: f, Handler: (*cryptoStreamAckHandler)(s)}, true
 }
 
 // PendingLen returns the number of bytes still queued for sending, which the
@@ -99,7 +127,7 @@ func (s *baseCryptoStream) WriteOffset() protocol.ByteCount {
 	return s.writeOffset
 }
 
-func (s *baseCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
+func (s *baseCryptoStream) popNewFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
 	f := &wire.CryptoFrame{Offset: s.writeOffset}
 	n := min(f.MaxDataLen(maxLen), protocol.ByteCount(len(s.writeBuf)))
 	if s.sentTailEnd > 0 {
@@ -146,8 +174,22 @@ func (s *baseCryptoStream) PopCryptoFrameTail(dataLen protocol.ByteCount) *wire.
 	return f
 }
 
+type cryptoStreamAckHandler baseCryptoStream
+
+var _ ackhandler.FrameHandler = &cryptoStreamAckHandler{}
+
+func (s *cryptoStreamAckHandler) OnAcked(wire.Frame) {}
+
+func (s *cryptoStreamAckHandler) OnLost(f wire.Frame) {
+	s.retransmissions = append(s.retransmissions, f.(*wire.CryptoFrame))
+}
+
 type cryptoStream struct {
 	baseCryptoStream
+}
+
+func (s *cryptoStream) PopCryptoFrame(maxLen protocol.ByteCount, v protocol.Version) (ackhandler.Frame, bool) {
+	return s.popFrame(maxLen, v, s.popNewFrame)
 }
 
 type clientHelloCut struct {
@@ -235,9 +277,13 @@ func (s *initialCryptoStream) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
+func (s *initialCryptoStream) PopCryptoFrame(maxLen protocol.ByteCount, v protocol.Version) (ackhandler.Frame, bool) {
+	return s.popFrame(maxLen, v, s.popNewFrame)
+}
+
+func (s *initialCryptoStream) popNewFrame(maxLen protocol.ByteCount) *wire.CryptoFrame {
 	if !s.scramble {
-		return s.baseCryptoStream.PopCryptoFrame(maxLen)
+		return s.baseCryptoStream.popNewFrame(maxLen)
 	}
 
 	// send out the skipped parts

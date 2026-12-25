@@ -26,7 +26,13 @@ func (c *emptyThenBlockingBatchConn) ReadBatch(ms []ipv4.Message, flags int) (in
 	case 2:
 		close(c.retrying)
 	}
-	return singlePacketReader{conn: c.UDPConn}.ReadBatch(ms, flags)
+	m := &ms[0]
+	var err error
+	m.N, m.NN, m.Flags, m.Addr, err = c.ReadMsgUDP(m.Buffers[0], m.OOB)
+	if err != nil {
+		return 0, err
+	}
+	return 1, nil
 }
 
 func TestTransportCloseAfterEmptyBatch(t *testing.T) {

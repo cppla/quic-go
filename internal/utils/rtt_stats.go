@@ -19,7 +19,7 @@ const DefaultInitialRTT = 100 * time.Millisecond
 
 // RTTStats provides round-trip statistics
 type RTTStats struct {
-	hasMeasurement bool
+	hasMeasurement atomic.Bool
 
 	minRTT        atomic.Int64 // nanoseconds
 	latestRTT     atomic.Int64 // nanoseconds
@@ -67,7 +67,7 @@ func (r *RTTStats) MaxAckDelay() time.Duration {
 
 // PTO gets the probe timeout duration.
 func (r *RTTStats) PTO(includeMaxAckDelay bool) time.Duration {
-	if !r.hasMeasurement {
+	if !r.hasMeasurement.Load() {
 		return 2 * DefaultInitialRTT
 	}
 	pto := r.SmoothedRTT() + max(4*r.MeanDeviation(), protocol.TimerGranularity)
@@ -88,7 +88,7 @@ func (r *RTTStats) UpdateRTT(sendDelta, ackDelay time.Duration) {
 	// the client may cause a high ackDelay to result in underestimation of the
 	// r.minRTT.
 	minRTT := time.Duration(r.minRTT.Load())
-	if !r.hasMeasurement || minRTT > sendDelta {
+	if !r.hasMeasurement.Load() || minRTT > sendDelta {
 		minRTT = sendDelta
 		r.minRTT.Store(sendDelta.Nanoseconds())
 	}
@@ -102,10 +102,10 @@ func (r *RTTStats) UpdateRTT(sendDelta, ackDelay time.Duration) {
 	}
 	r.latestRTT.Store(sample.Nanoseconds())
 	// First time call.
-	if !r.hasMeasurement {
-		r.hasMeasurement = true
+	if !r.hasMeasurement.Load() {
 		r.smoothedRTT.Store(sample.Nanoseconds())
 		r.meanDeviation.Store(sample.Nanoseconds() / 2)
+		r.hasMeasurement.Store(true)
 	} else {
 		smoothedRTT := r.SmoothedRTT()
 		meanDev := time.Duration(oneMinusBeta*float32(r.MeanDeviation()/time.Microsecond)+rttBeta*float32((smoothedRTT-sample).Abs()/time.Microsecond)) * time.Microsecond
@@ -116,7 +116,7 @@ func (r *RTTStats) UpdateRTT(sendDelta, ackDelay time.Duration) {
 }
 
 func (r *RTTStats) HasMeasurement() bool {
-	return r.hasMeasurement
+	return r.hasMeasurement.Load()
 }
 
 // SetMaxAckDelay sets the max_ack_delay
@@ -131,7 +131,7 @@ func (r *RTTStats) SetInitialRTT(t time.Duration) {
 	// we might already have obtained an RTT measurement.
 	// This can happen if we received the ClientHello in multiple pieces, and one of those pieces was lost.
 	// Discard the restored value. A fresh measurement is always better.
-	if r.hasMeasurement {
+	if r.hasMeasurement.Load() {
 		return
 	}
 	r.smoothedRTT.Store(int64(t))
@@ -139,7 +139,7 @@ func (r *RTTStats) SetInitialRTT(t time.Duration) {
 }
 
 func (r *RTTStats) ResetForPathMigration() {
-	r.hasMeasurement = false
+	r.hasMeasurement.Store(false)
 	r.minRTT.Store(DefaultInitialRTT.Nanoseconds())
 	r.latestRTT.Store(DefaultInitialRTT.Nanoseconds())
 	r.smoothedRTT.Store(DefaultInitialRTT.Nanoseconds())
@@ -149,7 +149,7 @@ func (r *RTTStats) ResetForPathMigration() {
 
 func (r *RTTStats) Clone() *RTTStats {
 	out := &RTTStats{}
-	out.hasMeasurement = r.hasMeasurement
+	out.hasMeasurement.Store(r.hasMeasurement.Load())
 	out.minRTT.Store(r.minRTT.Load())
 	out.latestRTT.Store(r.latestRTT.Load())
 	out.smoothedRTT.Store(r.smoothedRTT.Load())

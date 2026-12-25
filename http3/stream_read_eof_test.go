@@ -43,8 +43,8 @@ func TestStreamReadFrameEOF(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// FIN may arrive with the last bytes or on a separate read.
 			for _, src := range []io.Reader{bytes.NewReader(tc.wire), iotest.DataErrReader(bytes.NewReader(tc.wire))} {
-				str := newStream(&frameEOFStream{input: src}, nil, nil, nil, nil)
-				got, err := io.ReadAll(newResponseBody(str, -1, nil))
+				str := newReadTestStream(t, &frameEOFStream{input: src})
+				got, err := io.ReadAll(newResponseBody(str, -1, nil, nil))
 				require.Equal(t, tc.want, string(got))
 				require.ErrorIs(t, err, tc.err)
 			}
@@ -57,7 +57,7 @@ func TestStreamReadFrameInterrupted(t *testing.T) {
 		reset := &quic.StreamError{Remote: true, ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled)}
 		for _, end := range []error{io.EOF, reset} {
 			raw := &frameEOFStream{input: io.MultiReader(bytes.NewReader(prefix), iotest.ErrReader(os.ErrDeadlineExceeded))}
-			str := newStream(raw, nil, nil, nil, nil)
+			str := newReadTestStream(t, raw)
 			_, err := str.Read(make([]byte, 8))
 			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 			raw.input = iotest.ErrReader(end)
@@ -74,7 +74,7 @@ func TestStreamReadFrameInterrupted(t *testing.T) {
 
 func TestStreamReadTruncatedDATAWithFIN(t *testing.T) {
 	client, server := newStreamPair(t)
-	str := newStream(newStateTrackingStream(t.Context(), client, &mockStreamClearer{}, nil), nil, nil, nil, nil)
+	str := newReadTestStream(t, newStateTrackingStream(t.Context(), client, &mockStreamClearer{}, nil))
 	require.NoError(t, str.SetReadDeadline(time.Now().Add(scaleDuration(3*time.Second))))
 	_, err := server.Write([]byte{0, 3, 'a'})
 	require.NoError(t, err)
@@ -82,4 +82,14 @@ func TestStreamReadTruncatedDATAWithFIN(t *testing.T) {
 	got, err := io.ReadAll(str)
 	require.Equal(t, "a", string(got))
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func newReadTestStream(t *testing.T, wire datagramStream) *Stream {
+	t.Helper()
+	str := newStream(wire, &rawConn{}, nil, nil)
+	str.frameParser.closeConn = func(code quic.ApplicationErrorCode, _ string) error {
+		require.Equal(t, quic.ApplicationErrorCode(ErrCodeFrameError), code)
+		return nil
+	}
+	return str
 }

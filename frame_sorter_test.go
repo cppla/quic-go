@@ -2,37 +2,25 @@ package quic
 
 import (
 	rand "crypto/rand"
+	"fmt"
 	"math"
 	mrand "math/rand/v2"
 	"slices"
 	"testing"
 
 	"github.com/apernet/quic-go/internal/protocol"
+	"github.com/apernet/quic-go/internal/utils"
+	"github.com/apernet/quic-go/internal/wire"
 	ossfuzzseeds "github.com/quic-go/go-ossfuzz-seeds"
 
 	"github.com/stretchr/testify/require"
 )
 
+type byteInterval = utils.ByteInterval
+
 type callbackTracker struct {
 	called *bool
 	cb     func()
-}
-
-func BenchmarkFrameSorterInOrder(b *testing.B) {
-	s := newFrameSorter()
-	data := make([]byte, 1200)
-	var pos protocol.ByteCount
-	b.ReportAllocs()
-	for b.Loop() {
-		if err := s.Push(data, pos, nil); err != nil {
-			b.Fatal(err)
-		}
-		offset, got, _ := s.Pop()
-		if offset != pos || len(got) != len(data) {
-			b.Fatalf("expected frame at %d, got %d bytes at %d", pos, len(got), offset)
-		}
-		pos += protocol.ByteCount(len(data))
-	}
 }
 
 func (t *callbackTracker) WasCalled() bool { return *t.called }
@@ -125,11 +113,7 @@ func TestFrameSorterGapHandling(t *testing.T) {
 	}
 
 	checkGaps := func(t *testing.T, s *frameSorter, expectedGaps []byteInterval) {
-		actualGaps := s.gapTree.Values()
-		require.Len(t, actualGaps, len(expectedGaps))
-		for i, gap := range actualGaps {
-			require.Equal(t, expectedGaps[i], byteInterval{Start: gap.Start, End: gap.End})
-		}
+		require.Equal(t, expectedGaps, s.gapTree.Values())
 	}
 
 	// ---xxx--------------
@@ -1387,6 +1371,47 @@ func TestFrameSorterTooManyGaps(t *testing.T) {
 	require.EqualError(t, err, "too many gaps in received data")
 }
 
+// n 2-byte frames, each after a 2-byte gap, and then a frame that starts in the first gap
+// and ends in the last of these gaps, closing all gaps in between.
+func TestFrameSorterFrameClosesMultipleGaps(t *testing.T) {
+	for _, n := range []int{4, 192} {
+		t.Run(fmt.Sprintf("%d gaps", n), func(t *testing.T) {
+			data := make([]byte, 4*n)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			s := newFrameSorter()
+			for i := range n {
+				require.NoError(t, s.Push(data[4*i+2:4*i+4], protocol.ByteCount(4*i+2), nil))
+			}
+			require.Equal(t, n+1, s.gapTree.Len())
+
+			end := 4*n - 3
+			require.NoError(t, s.Push(data[1:end], 1, nil))
+			require.Equal(t, []byteInterval{
+				{Start: 0, End: 1},
+				{Start: protocol.ByteCount(end), End: protocol.ByteCount(end + 1)},
+				{Start: protocol.ByteCount(4 * n), End: protocol.MaxByteCount},
+			}, s.gapTree.Values())
+			require.Equal(t, 3, s.gapTree.Len())
+
+			// fill the remaining gaps, and read all data
+			require.NoError(t, s.Push(data[:1], 0, nil))
+			require.NoError(t, s.Push(data[end:end+1], protocol.ByteCount(end), nil))
+			var read []byte
+			for {
+				_, b, _ := s.Pop()
+				if b == nil {
+					break
+				}
+				read = append(read, b...)
+			}
+			require.Equal(t, data, read)
+			require.False(t, s.HasMoreData())
+		})
+	}
+}
+
 func TestFrameSorterRandomized(t *testing.T) {
 	t.Run("short", func(t *testing.T) {
 		testFrameSorterRandomized(t, 25, false, false)
@@ -1460,12 +1485,7 @@ func testFrameSorterRandomized(t *testing.T, dataLen protocol.ByteCount, injectD
 			callbacks = append(callbacks, tr)
 		}
 	}
-	require.Equal(t, 1, s.gapTree.Len())
-	require.Equal(t, byteInterval{Start: num * dataLen, End: protocol.MaxByteCount}, func() byteInterval {
-		gap := s.gapTree.Head()
-		require.NotNil(t, gap)
-		return byteInterval{Start: gap.Start, End: gap.End}
-	}())
+	require.Equal(t, []byteInterval{{Start: num * dataLen, End: protocol.MaxByteCount}}, s.gapTree.Values())
 
 	// read all data
 	var read []byte
@@ -1534,7 +1554,7 @@ func FuzzFrameSorter(f *testing.F) {
 	)
 
 	// Each operation is encoded as 3 bytes: 1 byte op type, 1 byte offset, 1 byte length.
-	// maxStreamLen is chosen larger than protocol.MinStreamFrameBufferSize so that overlapping
+	// maxStreamLen is chosen larger than wire.MinStreamFrameBufferSize so that overlapping
 	// frames can be cut down to less than that threshold. This ensures the small-cut code path
 	// in frameSorter.push (which copies the cut frame and fires the doneCb early) is exercised,
 	// while still allowing un-cut frames to be at or above the minimum size.
@@ -1545,7 +1565,7 @@ func FuzzFrameSorter(f *testing.F) {
 	)
 	// If MinStreamFrameBufferSize is ever changed to grow beyond maxStreamLen,
 	// the small-cut path becomes unreachable. Keep them in sync.
-	require.Less(f, protocol.MinStreamFrameBufferSize, maxStreamLen)
+	require.Less(f, wire.MinStreamFrameBufferSize, maxStreamLen)
 
 	corpus := ossfuzzseeds.New(f)
 	for _, seed := range [][]uint8{
@@ -1667,4 +1687,128 @@ func frameSorterFuzzPeek(t *testing.T, s *frameSorter, streamData []byte, receiv
 		return
 	}
 	require.Equal(t, streamData[offset:offset+length], p)
+}
+
+// The maximum number of gaps in the benchmarks, including the last gap, which ends at protocol.MaxByteCount.
+var frameSorterBenchmarkGaps = []int{10, 100, 1000, protocol.MaxStreamFrameSorterGaps}
+
+// Frames arrive in order. This is the common case.
+func BenchmarkFrameSorterInOrder(b *testing.B) {
+	b.ReportAllocs()
+	const frameSize protocol.ByteCount = 1200
+	data := make([]byte, frameSize)
+	s := newFrameSorter()
+
+	var offset protocol.ByteCount
+	for b.Loop() {
+		if err := s.Push(data, offset, nil); err != nil {
+			b.Fatal(err)
+		}
+		s.Pop()
+		offset += frameSize
+	}
+}
+
+// Every other frame is lost, and its retransmission arrives a fixed number of frames later.
+// New frames open gaps at the end, and retransmissions fill the first gap.
+func BenchmarkFrameSorterLossy(b *testing.B) {
+	const frameSize protocol.ByteCount = 1200
+
+	for _, numGaps := range frameSorterBenchmarkGaps {
+		b.Run(fmt.Sprintf("gaps=%d", numGaps), func(b *testing.B) {
+			b.ReportAllocs()
+			data := make([]byte, frameSize)
+			s := newFrameSorter()
+			// Receive numGaps-1 frames, each with a gap in front of it.
+			// Together with the last gap, these are numGaps gaps.
+			var next protocol.ByteCount // the end of the received data
+			for range numGaps - 1 {
+				require.NoError(b, s.Push(data, next+frameSize, nil))
+				next += 2 * frameSize
+			}
+
+			var lost protocol.ByteCount // the start of the first gap
+			for b.Loop() {
+				// the retransmission fills the first gap
+				if err := s.Push(data, lost, nil); err != nil {
+					b.Fatal(err)
+				}
+				// a new frame arrives, with a gap in front of it
+				if err := s.Push(data, next+frameSize, nil); err != nil {
+					b.Fatal(err)
+				}
+				// read the retransmitted frame and the frame after it
+				s.Pop()
+				s.Pop()
+				lost += 2 * frameSize
+				next += 2 * frameSize
+			}
+		})
+	}
+}
+
+// Every other frame is lost, and the last frame is received again.
+// This is the worst case for a list of gaps that is searched from the front.
+func BenchmarkFrameSorterDuplicate(b *testing.B) {
+	const frameSize protocol.ByteCount = 1200
+
+	for _, numGaps := range frameSorterBenchmarkGaps {
+		b.Run(fmt.Sprintf("gaps=%d", numGaps), func(b *testing.B) {
+			b.ReportAllocs()
+			data := make([]byte, frameSize)
+			s := newFrameSorter()
+			// Receive numGaps-1 frames, each with a gap in front of it.
+			// Together with the last gap, these are numGaps gaps.
+			var next protocol.ByteCount // the end of the received data
+			for range numGaps - 1 {
+				require.NoError(b, s.Push(data, next+frameSize, nil))
+				next += 2 * frameSize
+			}
+			last := next - frameSize
+
+			for b.Loop() {
+				if err := s.Push(data, last, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Frames arrive reordered in pairs (1, 0, 3, 2, ...), while there are many gaps further ahead.
+// The second frame of each pair splits the first gap, and the first frame fills the gap in front of it.
+// This is the worst case for a slice of gaps, which moves all gaps when the first gap changes.
+func BenchmarkFrameSorterReordered(b *testing.B) {
+	const frameSize protocol.ByteCount = 1200
+
+	for _, numGaps := range frameSorterBenchmarkGaps {
+		b.Run(fmt.Sprintf("gaps=%d", numGaps), func(b *testing.B) {
+			b.ReportAllocs()
+			data := make([]byte, frameSize)
+			s := newFrameSorter()
+			// Receive numGaps-2 frames far ahead, with a gap between each two.
+			// Together with the gap in front of them and the last gap, these are numGaps-1 gaps.
+			far := protocol.ByteCount(1 << 40)
+			for range numGaps - 2 {
+				require.NoError(b, s.Push(data, far, nil))
+				far += 2 * frameSize
+			}
+
+			var pair protocol.ByteCount // the start of the first gap
+			for b.Loop() {
+				// the second frame splits the first gap, which makes it numGaps gaps
+				if err := s.Push(data, pair+frameSize, nil); err != nil {
+					b.Fatal(err)
+				}
+				// the first frame fills the gap in front of it
+				if err := s.Push(data, pair, nil); err != nil {
+					b.Fatal(err)
+				}
+				// read both frames
+				s.Pop()
+				s.Pop()
+				pair += 2 * frameSize
+			}
+		})
+	}
 }

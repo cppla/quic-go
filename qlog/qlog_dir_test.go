@@ -20,15 +20,8 @@ func TestQLOGDIRSet(t *testing.T) {
 	qlogDir := filepath.Join(tmpDir, "qlogs")
 	t.Setenv("QLOGDIR", qlogDir)
 
-	t.Run("default connection tracer", func(t *testing.T) {
-		tracer := DefaultConnectionTracer(context.Background(), true, connID)
-		testQLOGDIRSet(t, qlogDir, tracer, []string{EventSchema})
-	})
-
-	t.Run("default connection tracer with schemas", func(t *testing.T) {
-		tracer := DefaultConnectionTracerWithSchemas(context.Background(), true, connID, []string{"urn:ietf:params:qlog:events:foobar"})
-		testQLOGDIRSet(t, qlogDir, tracer, []string{EventSchema, "urn:ietf:params:qlog:events:foobar"})
-	})
+	tracer := DefaultConnectionTracer(context.Background(), true, connID)
+	testQLOGDIRSet(t, qlogDir, tracer, []string{EventSchema})
 }
 
 func testQLOGDIRSet(t *testing.T, qlogDir string, tracer qlogwriter.Trace, expectedEventSchemas []string) {
@@ -65,4 +58,27 @@ func TestQLOGDIRNotSet(t *testing.T) {
 
 	tracer := DefaultConnectionTracer(context.Background(), true, connID)
 	require.Nil(t, tracer)
+}
+
+func TestQLOGDIRAdditionalSchemas(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("QLOGDIR", dir)
+	connID := protocol.ParseConnectionID([]byte{1, 2, 3})
+	const custom = "urn:ietf:params:qlog:events:custom"
+	schemas := []string{EventSchema, custom, custom}
+	tr := DefaultConnectionTracerWithSchemas(t.Context(), true, connID, schemas)
+	require.NotNil(t, tr)
+	schemas[1] = "changed"
+	file := tr.(*qlogwriter.FileSeq)
+	require.True(t, file.SupportsSchemas(custom))
+	require.False(t, file.SupportsSchemas("changed"))
+	testQLOGDIRSet(t, dir, tr, []string{EventSchema, custom})
+
+	// Extra schemas only apply to the trace that requested them.
+	dir = t.TempDir()
+	t.Setenv("QLOGDIR", dir)
+	tr = DefaultConnectionTracer(t.Context(), false, connID)
+	require.NotNil(t, tr)
+	require.False(t, tr.(*qlogwriter.FileSeq).SupportsSchemas(custom))
+	testQLOGDIRSet(t, dir, tr, []string{EventSchema})
 }

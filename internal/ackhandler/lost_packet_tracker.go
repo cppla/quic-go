@@ -8,6 +8,8 @@ import (
 	"github.com/apernet/quic-go/internal/protocol"
 )
 
+const maxTrackedLostPackets = 64
+
 type lostPacket struct {
 	PacketNumber protocol.PacketNumber
 	SendTime     monotime.Time
@@ -15,13 +17,11 @@ type lostPacket struct {
 }
 
 type lostPacketTracker struct {
-	maxLength   int
 	lostPackets []lostPacket
 }
 
-func newLostPacketTracker(maxLength int) *lostPacketTracker {
+func newLostPacketTracker() *lostPacketTracker {
 	return &lostPacketTracker{
-		maxLength: maxLength,
 		// Preallocate a small slice only.
 		// Hopefully we won't lose many packets.
 		lostPackets: make([]lostPacket, 0, 4),
@@ -29,7 +29,7 @@ func newLostPacketTracker(maxLength int) *lostPacketTracker {
 }
 
 func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time, length protocol.ByteCount) {
-	if len(t.lostPackets) == t.maxLength {
+	if len(t.lostPackets) == maxTrackedLostPackets {
 		t.lostPackets = t.lostPackets[1:]
 	}
 	t.lostPackets = append(t.lostPackets, lostPacket{
@@ -39,17 +39,19 @@ func (t *lostPacketTracker) Add(p protocol.PacketNumber, sendTime monotime.Time,
 	})
 }
 
-// Delete removes a packet from the lost packet tracker and returns its length.
+// Delete deletes a packet from the lost packet tracker and returns its length.
 // This function is not optimized for performance if many packets are lost,
 // but it is only used when a spurious loss is detected, which is rare.
 func (t *lostPacketTracker) Delete(pn protocol.PacketNumber) protocol.ByteCount {
-	for i, p := range t.lostPackets {
-		if p.PacketNumber == pn {
-			t.lostPackets = slices.Delete(t.lostPackets, i, i+1)
-			return p.Length
+	var length protocol.ByteCount
+	t.lostPackets = slices.DeleteFunc(t.lostPackets, func(p lostPacket) bool {
+		if p.PacketNumber != pn {
+			return false
 		}
-	}
-	return 0
+		length = p.Length
+		return true
+	})
+	return length
 }
 
 func (t *lostPacketTracker) All() iter.Seq2[protocol.PacketNumber, monotime.Time] {
@@ -76,4 +78,8 @@ func (t *lostPacketTracker) DeleteBefore(ti monotime.Time) {
 		}
 	}
 	t.lostPackets = slices.Delete(t.lostPackets, 0, idx)
+}
+
+func (t *lostPacketTracker) Reset() {
+	t.lostPackets = t.lostPackets[:0]
 }

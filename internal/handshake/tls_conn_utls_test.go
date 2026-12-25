@@ -569,3 +569,16 @@ func TestChromeQUICClosePendingResume(t *testing.T) {
 		require.Equal(t, tls.QUICNoEvent, client.NextEvent().Kind)
 	})
 }
+
+func TestUTLSClientCertificatePreservesSignaturePreferences(t *testing.T) {
+	cert := &tls.Certificate{SupportedSignatureAlgorithms: []tls.SignatureScheme{tls.PSSWithSHA256, tls.ECDSAWithP256AndSHA256}}
+	conf, err := utlsConfigFromStd(&tls.Config{GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) { return cert, nil }})
+	require.NoError(t, err)
+	converted, err := conf.GetClientCertificate(&utls.CertificateRequestInfo{})
+	require.NoError(t, err)
+	require.Equal(t, []utls.SignatureScheme{utls.PSSWithSHA256, utls.ECDSAWithP256AndSHA256}, converted.SupportedSignatureAlgorithms)
+	cert.SupportedSignatureAlgorithms = nil
+	converted, err = conf.GetClientCertificate(&utls.CertificateRequestInfo{})
+	require.NoError(t, err)
+	require.Nil(t, converted.SupportedSignatureAlgorithms)
+}

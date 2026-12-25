@@ -32,28 +32,19 @@ func (c *Config) maxRetryTokenAge() time.Duration {
 	return c.handshakeTimeout()
 }
 
+func (c *Config) initialPacketSize() protocol.ByteCount {
+	if c.InitialPacketSize > 0 {
+		return protocol.ByteCount(c.InitialPacketSize)
+	}
+	if c.initialPacketSizeHint > 0 {
+		return protocol.ByteCount(c.initialPacketSizeHint)
+	}
+	return protocol.InitialPacketSize
+}
+
 func validateConfig(config *Config) error {
 	if config == nil {
 		return nil
-	}
-	const maxStreams = 1 << 60
-	if config.MaxIncomingStreams > maxStreams {
-		config.MaxIncomingStreams = maxStreams
-	}
-	if config.MaxIncomingUniStreams > maxStreams {
-		config.MaxIncomingUniStreams = maxStreams
-	}
-	if config.MaxStreamReceiveWindow > quicvarint.Max {
-		config.MaxStreamReceiveWindow = quicvarint.Max
-	}
-	if config.MaxConnectionReceiveWindow > quicvarint.Max {
-		config.MaxConnectionReceiveWindow = quicvarint.Max
-	}
-	if config.InitialPacketSize > 0 && config.InitialPacketSize < protocol.MinInitialPacketSize {
-		config.InitialPacketSize = protocol.MinInitialPacketSize
-	}
-	if config.InitialPacketSize > protocol.MaxPacketBufferSize {
-		config.InitialPacketSize = protocol.MaxPacketBufferSize
 	}
 	// check that all QUIC versions are actually supported
 	for _, v := range config.Versions {
@@ -61,11 +52,23 @@ func validateConfig(config *Config) error {
 			return fmt.Errorf("invalid QUIC version: %s", v)
 		}
 	}
+	if config.MaxDatagramFrameSize < 0 || config.MaxDatagramFrameSize > quicvarint.Max {
+		return fmt.Errorf("invalid maximum DATAGRAM frame size: %d", config.MaxDatagramFrameSize)
+	}
+	if config.AssumePeerMaxDatagramFrameSize < 0 || config.AssumePeerMaxDatagramFrameSize > quicvarint.Max {
+		return fmt.Errorf("invalid assumed peer maximum DATAGRAM frame size: %d", config.AssumePeerMaxDatagramFrameSize)
+	}
+	switch config.CongestionControl {
+	case CongestionControlNewReno, CongestionControlPrague:
+	default:
+		return fmt.Errorf("invalid congestion control algorithm: %d", config.CongestionControl)
+	}
 	return nil
 }
 
-// populateConfig populates fields in the quic.Config with their default values, if none are set
+// populateConfig returns a copy of the quic.Config with default values set and out-of-range values clamped
 // it may be called with nil
+// InitialPacketSize keeps zero to distinguish the default from an explicit packet-size floor.
 func populateConfig(config *Config) *Config {
 	if config == nil {
 		config = &Config{}
@@ -82,37 +85,38 @@ func populateConfig(config *Config) *Config {
 	if config.MaxIdleTimeout != 0 {
 		idleTimeout = config.MaxIdleTimeout
 	}
-	initialStreamReceiveWindow := config.InitialStreamReceiveWindow
+	initialStreamReceiveWindow := min(config.InitialStreamReceiveWindow, quicvarint.Max)
 	if initialStreamReceiveWindow == 0 {
 		initialStreamReceiveWindow = protocol.DefaultInitialMaxStreamData
 	}
-	maxStreamReceiveWindow := config.MaxStreamReceiveWindow
+	maxStreamReceiveWindow := min(config.MaxStreamReceiveWindow, quicvarint.Max)
 	if maxStreamReceiveWindow == 0 {
 		maxStreamReceiveWindow = protocol.DefaultMaxReceiveStreamFlowControlWindow
 	}
-	initialConnectionReceiveWindow := config.InitialConnectionReceiveWindow
+	initialConnectionReceiveWindow := min(config.InitialConnectionReceiveWindow, quicvarint.Max)
 	if initialConnectionReceiveWindow == 0 {
 		initialConnectionReceiveWindow = protocol.DefaultInitialMaxData
 	}
-	maxConnectionReceiveWindow := config.MaxConnectionReceiveWindow
+	maxConnectionReceiveWindow := min(config.MaxConnectionReceiveWindow, quicvarint.Max)
 	if maxConnectionReceiveWindow == 0 {
 		maxConnectionReceiveWindow = protocol.DefaultMaxReceiveConnectionFlowControlWindow
 	}
-	maxIncomingStreams := config.MaxIncomingStreams
+	const maxStreams = 1 << 60
+	maxIncomingStreams := min(config.MaxIncomingStreams, maxStreams)
 	if maxIncomingStreams == 0 {
 		maxIncomingStreams = protocol.DefaultMaxIncomingStreams
 	} else if maxIncomingStreams < 0 {
 		maxIncomingStreams = 0
 	}
-	maxIncomingUniStreams := config.MaxIncomingUniStreams
+	maxIncomingUniStreams := min(config.MaxIncomingUniStreams, maxStreams)
 	if maxIncomingUniStreams == 0 {
 		maxIncomingUniStreams = protocol.DefaultMaxIncomingUniStreams
 	} else if maxIncomingUniStreams < 0 {
 		maxIncomingUniStreams = 0
 	}
-	initialPacketSize := config.InitialPacketSize
-	if initialPacketSize == 0 {
-		initialPacketSize = protocol.InitialPacketSize
+	initialPacketSize := min(config.InitialPacketSize, protocol.MaxPacketBufferSize)
+	if initialPacketSize > 0 && initialPacketSize < protocol.MinInitialPacketSize {
+		initialPacketSize = protocol.MinInitialPacketSize
 	}
 	enableDatagrams := config.EnableDatagrams
 	omitMaxDatagramFrameSize := config.OmitMaxDatagramFrameSize
@@ -147,6 +151,7 @@ func populateConfig(config *Config) *Config {
 		AllowConnectionWindowIncrease:    config.AllowConnectionWindowIncrease,
 		MaxIncomingStreams:               maxIncomingStreams,
 		MaxIncomingUniStreams:            maxIncomingUniStreams,
+		RequireStreamCreditRelease:       config.RequireStreamCreditRelease,
 		TokenStore:                       config.TokenStore,
 		EnableDatagrams:                  enableDatagrams,
 		OmitMaxDatagramFrameSize:         omitMaxDatagramFrameSize,
@@ -154,6 +159,7 @@ func populateConfig(config *Config) *Config {
 		InitialPacketSize:                initialPacketSize,
 		DisablePathMTUDiscovery:          config.DisablePathMTUDiscovery,
 		EnableStreamResetPartialDelivery: config.EnableStreamResetPartialDelivery,
+		CongestionControl:                config.CongestionControl,
 		Allow0RTT:                        config.Allow0RTT,
 		Tracer:                           config.Tracer,
 		MaxDatagramFrameSize:             config.MaxDatagramFrameSize,

@@ -20,7 +20,7 @@ func TestStreamDeadlines(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockSender := NewMockStreamSender(mockCtrl)
 	fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
-	str := newStream(context.Background(), streamID, mockSender, fc, false)
+	str := newStream(context.Background(), streamID, mockSender, fc)
 
 	// SetDeadline sets both read and write deadlines
 	str.SetDeadline(time.Now().Add(-time.Second))
@@ -39,13 +39,34 @@ func TestStreamReceiveFinalSizeCallback(t *testing.T) {
 	mockCtrl := gomock.NewController(t)
 	mockSender := NewMockStreamSender(mockCtrl)
 	fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
-	str := newStream(context.Background(), streamID, mockSender, fc, false)
+	str := newStream(context.Background(), streamID, mockSender, fc)
 
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{Data: []byte("foobar"), Fin: true}, monotime.Now()))
 
 	var size int64
 	str.SetReceiveFinalSizeCallback(func(s int64) { size = s })
 	require.EqualValues(t, 6, size)
+}
+
+func TestStreamResetStreamAtFlowControl(t *testing.T) {
+	mockSender := NewMockStreamSender(gomock.NewController(t))
+	str := newStream(context.Background(), 1337, mockSender, newTestStreamFlowControllerWithSendWindow(1337, 3))
+	mockSender.EXPECT().supportsResetStreamAt().Return(true).AnyTimes()
+	mockSender.EXPECT().onHasStreamData(protocol.StreamID(1337), gomock.Any()).Times(2)
+	mockSender.EXPECT().onHasStreamControlFrame(protocol.StreamID(1337), str)
+	_, err := str.Write([]byte("foobar"))
+	require.NoError(t, err)
+	str.SetReliableBoundary()
+	str.CancelWrite(42)
+	// the Final Size would exceed the flow control limit
+	_, ok, hasMore := str.getControlFrame(monotime.Now())
+	require.False(t, ok)
+	require.False(t, hasMore) // MAX_STREAM_DATA requeues the pending reset.
+
+	str.updateSendWindow(6)
+	cf, ok, _ := str.getControlFrame(monotime.Now())
+	require.True(t, ok)
+	require.Equal(t, &wire.ResetStreamFrame{StreamID: 1337, FinalSize: 6, ErrorCode: 42, ReliableSize: 6}, cf.Frame)
 }
 
 func TestStreamCompletion(t *testing.T) {
@@ -89,7 +110,7 @@ func TestStreamCompletion(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
 		mockSender := NewMockStreamSender(mockCtrl)
 		fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
-		str := newStream(context.Background(), streamID, mockSender, fc, false)
+		str := newStream(context.Background(), streamID, mockSender, fc)
 
 		completeReadSide(t, str, mockCtrl)
 		mockSender.EXPECT().onStreamCompleted(streamID)
@@ -100,7 +121,7 @@ func TestStreamCompletion(t *testing.T) {
 		mockCtrl := gomock.NewController(t)
 		mockSender := NewMockStreamSender(mockCtrl)
 		fc := newTestStreamFlowControllerWithSendWindow(streamID, protocol.MaxByteCount)
-		str := newStream(context.Background(), streamID, mockSender, fc, false)
+		str := newStream(context.Background(), streamID, mockSender, fc)
 
 		completeWriteSide(t, str, mockCtrl, mockSender)
 		mockSender.EXPECT().onStreamCompleted(streamID)

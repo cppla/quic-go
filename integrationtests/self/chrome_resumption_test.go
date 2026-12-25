@@ -52,13 +52,13 @@ func TestChromeSessionResumptionNeverSends0RTTPackets(t *testing.T) {
 				defer closeLink(t)
 				serverTransport := &quic.Transport{Conn: serverPacket}
 				defer serverTransport.Close()
-				listener, err := serverTransport.ListenEarly(serverTLS, getQuicConfig(&quic.Config{Versions: []quic.Version{quic.Version1}, Allow0RTT: true}))
+				listener, err := serverTransport.ListenEarly(serverTLS, getQuicConfig(&quic.Config{Allow0RTT: true}))
 				require.NoError(t, err)
 				defer listener.Close()
 				clientTransport := &quic.Transport{Conn: clientPacket}
 				defer clientTransport.Close()
 				cache := &chromePacketSessionCache{ClientSessionCache: utls.NewLRUClientSessionCache(4), stored: make(chan bool, 8)}
-				clientConfig := getQuicConfig(&quic.Config{Versions: []quic.Version{quic.Version1}, ChromeParrot: true, ChromeParrotSessionCache: cache})
+				clientConfig := getQuicConfig(&quic.Config{ChromeParrot: true, ChromeParrotSessionCache: cache})
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 				defer cancel()
 				for _, warm := range []bool{false, true} {
@@ -78,6 +78,7 @@ func TestChromeSessionResumptionNeverSends0RTTPackets(t *testing.T) {
 					case <-ctx.Done():
 						t.Fatal(ctx.Err())
 					}
+					require.Equal(t, version, client.ConnectionState().Version)
 					require.Equal(t, warm, client.ConnectionState().TLS.DidResume)
 					require.Equal(t, warm, server.ConnectionState().TLS.DidResume)
 					require.NotEmpty(t, client.ConnectionState().TLS.VerifiedChains)

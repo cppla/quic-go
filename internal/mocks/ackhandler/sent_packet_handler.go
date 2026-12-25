@@ -157,15 +157,15 @@ func (c *MockSentPacketHandlerGetLossDetectionTimeoutCall) DoAndReturn(f func() 
 }
 
 // MigratedPath mocks base method.
-func (m *MockSentPacketHandler) MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount) {
+func (m *MockSentPacketHandler) MigratedPath(now monotime.Time, initialMaxPacketSize protocol.ByteCount, enableECN bool) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "MigratedPath", now, initialMaxPacketSize)
+	m.ctrl.Call(m, "MigratedPath", now, initialMaxPacketSize, enableECN)
 }
 
 // MigratedPath indicates an expected call of MigratedPath.
-func (mr *MockSentPacketHandlerMockRecorder) MigratedPath(now, initialMaxPacketSize any) *MockSentPacketHandlerMigratedPathCall {
+func (mr *MockSentPacketHandlerMockRecorder) MigratedPath(now, initialMaxPacketSize, enableECN any) *MockSentPacketHandlerMigratedPathCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigratedPath", reflect.TypeOf((*MockSentPacketHandler)(nil).MigratedPath), now, initialMaxPacketSize)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigratedPath", reflect.TypeOf((*MockSentPacketHandler)(nil).MigratedPath), now, initialMaxPacketSize, enableECN)
 	return &MockSentPacketHandlerMigratedPathCall{Call: call}
 }
 
@@ -181,13 +181,13 @@ func (c *MockSentPacketHandlerMigratedPathCall) Return() *MockSentPacketHandlerM
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockSentPacketHandlerMigratedPathCall) Do(f func(monotime.Time, protocol.ByteCount)) *MockSentPacketHandlerMigratedPathCall {
+func (c *MockSentPacketHandlerMigratedPathCall) Do(f func(monotime.Time, protocol.ByteCount, bool)) *MockSentPacketHandlerMigratedPathCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockSentPacketHandlerMigratedPathCall) DoAndReturn(f func(monotime.Time, protocol.ByteCount)) *MockSentPacketHandlerMigratedPathCall {
+func (c *MockSentPacketHandlerMigratedPathCall) DoAndReturn(f func(monotime.Time, protocol.ByteCount, bool)) *MockSentPacketHandlerMigratedPathCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -231,7 +231,7 @@ func (c *MockSentPacketHandlerOnLossDetectionTimeoutCall) DoAndReturn(f func(mon
 }
 
 // PeekPacketNumber mocks base method.
-func (m *MockSentPacketHandler) PeekPacketNumber(arg0 protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen) {
+func (m *MockSentPacketHandler) PeekPacketNumber(arg0 protocol.PacketNumberSpace) (protocol.PacketNumber, protocol.PacketNumberLen) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "PeekPacketNumber", arg0)
 	ret0, _ := ret[0].(protocol.PacketNumber)
@@ -258,19 +258,19 @@ func (c *MockSentPacketHandlerPeekPacketNumberCall) Return(arg0 protocol.PacketN
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockSentPacketHandlerPeekPacketNumberCall) Do(f func(protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen)) *MockSentPacketHandlerPeekPacketNumberCall {
+func (c *MockSentPacketHandlerPeekPacketNumberCall) Do(f func(protocol.PacketNumberSpace) (protocol.PacketNumber, protocol.PacketNumberLen)) *MockSentPacketHandlerPeekPacketNumberCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockSentPacketHandlerPeekPacketNumberCall) DoAndReturn(f func(protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen)) *MockSentPacketHandlerPeekPacketNumberCall {
+func (c *MockSentPacketHandlerPeekPacketNumberCall) DoAndReturn(f func(protocol.PacketNumberSpace) (protocol.PacketNumber, protocol.PacketNumberLen)) *MockSentPacketHandlerPeekPacketNumberCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
 
 // PopPacketNumber mocks base method.
-func (m *MockSentPacketHandler) PopPacketNumber(arg0 protocol.EncryptionLevel) protocol.PacketNumber {
+func (m *MockSentPacketHandler) PopPacketNumber(arg0 protocol.PacketNumberSpace) protocol.PacketNumber {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "PopPacketNumber", arg0)
 	ret0, _ := ret[0].(protocol.PacketNumber)
@@ -296,19 +296,19 @@ func (c *MockSentPacketHandlerPopPacketNumberCall) Return(arg0 protocol.PacketNu
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockSentPacketHandlerPopPacketNumberCall) Do(f func(protocol.EncryptionLevel) protocol.PacketNumber) *MockSentPacketHandlerPopPacketNumberCall {
+func (c *MockSentPacketHandlerPopPacketNumberCall) Do(f func(protocol.PacketNumberSpace) protocol.PacketNumber) *MockSentPacketHandlerPopPacketNumberCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockSentPacketHandlerPopPacketNumberCall) DoAndReturn(f func(protocol.EncryptionLevel) protocol.PacketNumber) *MockSentPacketHandlerPopPacketNumberCall {
+func (c *MockSentPacketHandlerPopPacketNumberCall) DoAndReturn(f func(protocol.PacketNumberSpace) protocol.PacketNumber) *MockSentPacketHandlerPopPacketNumberCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
 
 // QueueProbePacket mocks base method.
-func (m *MockSentPacketHandler) QueueProbePacket(arg0 protocol.EncryptionLevel) bool {
+func (m *MockSentPacketHandler) QueueProbePacket(arg0 protocol.PacketNumberSpace) bool {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "QueueProbePacket", arg0)
 	ret0, _ := ret[0].(bool)
@@ -334,13 +334,13 @@ func (c *MockSentPacketHandlerQueueProbePacketCall) Return(arg0 bool) *MockSentP
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockSentPacketHandlerQueueProbePacketCall) Do(f func(protocol.EncryptionLevel) bool) *MockSentPacketHandlerQueueProbePacketCall {
+func (c *MockSentPacketHandlerQueueProbePacketCall) Do(f func(protocol.PacketNumberSpace) bool) *MockSentPacketHandlerQueueProbePacketCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockSentPacketHandlerQueueProbePacketCall) DoAndReturn(f func(protocol.EncryptionLevel) bool) *MockSentPacketHandlerQueueProbePacketCall {
+func (c *MockSentPacketHandlerQueueProbePacketCall) DoAndReturn(f func(protocol.PacketNumberSpace) bool) *MockSentPacketHandlerQueueProbePacketCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

@@ -11,6 +11,7 @@ import (
 	mockackhandler "github.com/apernet/quic-go/internal/mocks/ackhandler"
 	"github.com/apernet/quic-go/internal/monotime"
 	"github.com/apernet/quic-go/internal/protocol"
+	"github.com/apernet/quic-go/internal/udp"
 	"github.com/apernet/quic-go/internal/utils"
 	"github.com/apernet/quic-go/internal/wire"
 
@@ -41,9 +42,9 @@ func TestConnectionMigrationSynchronizesPublicState(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			oldRaw := NewMockRawConn(ctrl)
 			oldRaw.EXPECT().LocalAddr().Return(oldLocal)
-			oldRaw.EXPECT().capabilities().Return(connCapabilities{}).AnyTimes()
+			oldRaw.EXPECT().Capabilities().Return(udp.Capabilities{}).AnyTimes()
 			newRaw := NewMockRawConn(ctrl)
-			newRaw.EXPECT().capabilities().Return(connCapabilities{GSO: true}).AnyTimes()
+			newRaw.EXPECT().Capabilities().Return(udp.Capabilities{GSO: true}).AnyTimes()
 			constructing := make(chan struct{})
 			allowConstruction := make(chan struct{})
 			releaseConstruction := sync.OnceFunc(func() { close(allowConstruction) })
@@ -56,17 +57,18 @@ func TestConnectionMigrationSynchronizesPublicState(t *testing.T) {
 			crypto := mocks.NewMockCryptoSetup(ctrl)
 			crypto.EXPECT().ConnectionState().Return(handshake.ConnectionState{}).AnyTimes()
 			sentPackets := mockackhandler.NewMockSentPacketHandler(ctrl)
-			sentPackets.EXPECT().MigratedPath(gomock.Any(), protocol.ByteCount(1200))
+			sentPackets.EXPECT().MigratedPath(gomock.Any(), protocol.ByteCount(1200), false)
 			oldQueue := NewMockSender(ctrl)
 			c := &Conn{
-				conn:                newSendConn(oldRaw, remote, packetInfo{}, utils.DefaultLogger),
+				conn:                newSendConn(oldRaw, remote, udp.PacketInfo{}, utils.DefaultLogger),
 				config:              &Config{InitialPacketSize: 1200},
-				peerParams:          &wire.TransportParameters{},
+				connIDGenerator:     &connIDGenerator{},
 				cryptoStreamHandler: crypto,
 				sentPacketHandler:   sentPackets,
 				mtuDiscoverer:       newMTUDiscoverer(utils.NewRTTStats(), 1200, 1452, nil),
 				sendQueue:           oldQueue,
 			}
+			c.peerParams.Store(&wire.TransportParameters{})
 			// Queue shutdown must happen after releasing the state lock: a
 			// queue or its writer can still inspect the connection while closing.
 			queueCloseAddress := make(chan net.Addr, 1)

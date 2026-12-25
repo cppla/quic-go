@@ -8,12 +8,10 @@ import (
 
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/qerr"
-	"github.com/apernet/quic-go/internal/wire"
 )
 
 type outgoingStream interface {
 	updateSendWindow(protocol.ByteCount)
-	enableResetStreamAt()
 	closeForShutdown(error)
 }
 
@@ -31,7 +29,7 @@ type outgoingStreamsMap[T outgoingStream] struct {
 	drainDone  chan struct{}     // allocated only while waiting for stream completion
 
 	newStream            func(protocol.StreamID) T
-	queueStreamIDBlocked func(*wire.StreamsBlockedFrame)
+	updateStreamsBlocked func(_ protocol.StreamType, limit protocol.StreamNum, blocked bool)
 
 	closeErr error
 }
@@ -39,7 +37,7 @@ type outgoingStreamsMap[T outgoingStream] struct {
 func newOutgoingStreamsMap[T outgoingStream](
 	streamType protocol.StreamType,
 	newStream func(protocol.StreamID) T,
-	queueControlFrame func(wire.Frame),
+	updateStreamsBlocked func(_ protocol.StreamType, limit protocol.StreamNum, blocked bool),
 	pers protocol.Perspective,
 ) *outgoingStreamsMap[T] {
 	var nextStream protocol.StreamID
@@ -59,7 +57,7 @@ func newOutgoingStreamsMap[T outgoingStream](
 		maxStream:            protocol.InvalidStreamNum,
 		nextStream:           nextStream,
 		newStream:            newStream,
-		queueStreamIDBlocked: func(f *wire.StreamsBlockedFrame) { queueControlFrame(f) },
+		updateStreamsBlocked: updateStreamsBlocked,
 	}
 }
 
@@ -93,9 +91,9 @@ func (m *outgoingStreamsMap[T]) OpenStreamSync(ctx context.Context) (T, error) {
 		return m.openStream(), nil
 	}
 
+	m.maybeSendBlockedFrame()
 	waitChan := make(chan struct{}, 1)
 	m.openQueue = append(m.openQueue, waitChan)
-	m.maybeSendBlockedFrame()
 
 	for {
 		m.mutex.Unlock()
@@ -141,10 +139,11 @@ func (m *outgoingStreamsMap[T]) openStream() T {
 	return s
 }
 
-// maybeSendBlockedFrame queues a STREAMS_BLOCKED frame for the current stream offset,
-// if we haven't sent one for this offset yet
+// maybeSendBlockedFrame considers one new request in addition to any
+// waiters. A FIFO handoff can still be pending after MAX_STREAMS granted
+// enough credit for all of them.
 func (m *outgoingStreamsMap[T]) maybeSendBlockedFrame() {
-	if m.blockedSent {
+	if m.blockedSent || m.nextStream+4*protocol.StreamID(len(m.openQueue)) <= m.maxStream {
 		return
 	}
 
@@ -152,10 +151,7 @@ func (m *outgoingStreamsMap[T]) maybeSendBlockedFrame() {
 	if m.maxStream != protocol.InvalidStreamID {
 		streamLimit = m.maxStream.StreamNum()
 	}
-	m.queueStreamIDBlocked(&wire.StreamsBlockedFrame{
-		Type:        m.streamType,
-		StreamLimit: streamLimit,
-	})
+	m.updateStreamsBlocked(m.streamType, streamLimit, true)
 	m.blockedSent = true
 }
 
@@ -219,10 +215,12 @@ func (m *outgoingStreamsMap[T]) SetMaxStream(id protocol.StreamID) {
 		return
 	}
 	m.maxStream = id
-	m.blockedSent = false
-	if m.maxStream < m.nextStream-4+4*protocol.StreamID(len(m.openQueue)) {
-		m.maybeSendBlockedFrame()
+	blocked := m.maxStream < m.nextStream-4+4*protocol.StreamID(len(m.openQueue))
+	// STREAMS_BLOCKED frames are only sent while blocked on the current limit, see RFC 9000 Section 13.3.
+	if blocked || m.blockedSent {
+		m.updateStreamsBlocked(m.streamType, m.maxStream.StreamNum(), blocked)
 	}
+	m.blockedSent = blocked
 	m.maybeUnblockOpenSync()
 }
 
@@ -233,14 +231,6 @@ func (m *outgoingStreamsMap[T]) UpdateSendWindow(limit protocol.ByteCount) {
 	m.mutex.Lock()
 	for _, str := range m.streams {
 		str.updateSendWindow(limit)
-	}
-	m.mutex.Unlock()
-}
-
-func (m *outgoingStreamsMap[T]) EnableResetStreamAt() {
-	m.mutex.Lock()
-	for _, str := range m.streams {
-		str.enableResetStreamAt()
 	}
 	m.mutex.Unlock()
 }

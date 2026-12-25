@@ -12,6 +12,7 @@ package ackhandler
 import (
 	reflect "reflect"
 
+	monotime "github.com/apernet/quic-go/internal/monotime"
 	protocol "github.com/apernet/quic-go/internal/protocol"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -41,10 +42,10 @@ func (m *MockECNHandler) EXPECT() *MockECNHandlerMockRecorder {
 }
 
 // HandleNewlyAcked mocks base method.
-func (m *MockECNHandler) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ect1, ecnce int64) bool {
+func (m *MockECNHandler) HandleNewlyAcked(packets []packetWithPacketNumber, ect0, ect1, ecnce int64) int64 {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "HandleNewlyAcked", packets, ect0, ect1, ecnce)
-	ret0, _ := ret[0].(bool)
+	ret0, _ := ret[0].(int64)
 	return ret0
 }
 
@@ -61,19 +62,19 @@ type MockECNHandlerHandleNewlyAckedCall struct {
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockECNHandlerHandleNewlyAckedCall) Return(congested bool) *MockECNHandlerHandleNewlyAckedCall {
-	c.Call = c.Call.Return(congested)
+func (c *MockECNHandlerHandleNewlyAckedCall) Return(newECNCE int64) *MockECNHandlerHandleNewlyAckedCall {
+	c.Call = c.Call.Return(newECNCE)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockECNHandlerHandleNewlyAckedCall) Do(f func([]packetWithPacketNumber, int64, int64, int64) bool) *MockECNHandlerHandleNewlyAckedCall {
+func (c *MockECNHandlerHandleNewlyAckedCall) Do(f func([]packetWithPacketNumber, int64, int64, int64) int64) *MockECNHandlerHandleNewlyAckedCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockECNHandlerHandleNewlyAckedCall) DoAndReturn(f func([]packetWithPacketNumber, int64, int64, int64) bool) *MockECNHandlerHandleNewlyAckedCall {
+func (c *MockECNHandlerHandleNewlyAckedCall) DoAndReturn(f func([]packetWithPacketNumber, int64, int64, int64) int64) *MockECNHandlerHandleNewlyAckedCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -110,6 +111,42 @@ func (c *MockECNHandlerLostPacketCall) Do(f func(protocol.PacketNumber)) *MockEC
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockECNHandlerLostPacketCall) DoAndReturn(f func(protocol.PacketNumber)) *MockECNHandlerLostPacketCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// MigratedPath mocks base method.
+func (m *MockECNHandler) MigratedPath(oldPathDrainTime monotime.Time) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "MigratedPath", oldPathDrainTime)
+}
+
+// MigratedPath indicates an expected call of MigratedPath.
+func (mr *MockECNHandlerMockRecorder) MigratedPath(oldPathDrainTime any) *MockECNHandlerMigratedPathCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MigratedPath", reflect.TypeOf((*MockECNHandler)(nil).MigratedPath), oldPathDrainTime)
+	return &MockECNHandlerMigratedPathCall{Call: call}
+}
+
+// MockECNHandlerMigratedPathCall wrap *gomock.Call
+type MockECNHandlerMigratedPathCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockECNHandlerMigratedPathCall) Return() *MockECNHandlerMigratedPathCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockECNHandlerMigratedPathCall) Do(f func(monotime.Time)) *MockECNHandlerMigratedPathCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockECNHandlerMigratedPathCall) DoAndReturn(f func(monotime.Time)) *MockECNHandlerMigratedPathCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -153,15 +190,15 @@ func (c *MockECNHandlerModeCall) DoAndReturn(f func() protocol.ECN) *MockECNHand
 }
 
 // SentPacket mocks base method.
-func (m *MockECNHandler) SentPacket(arg0 protocol.PacketNumber, arg1 protocol.ECN) {
+func (m *MockECNHandler) SentPacket(arg0 monotime.Time, arg1 protocol.PacketNumber, arg2 protocol.ECN) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SentPacket", arg0, arg1)
+	m.ctrl.Call(m, "SentPacket", arg0, arg1, arg2)
 }
 
 // SentPacket indicates an expected call of SentPacket.
-func (mr *MockECNHandlerMockRecorder) SentPacket(arg0, arg1 any) *MockECNHandlerSentPacketCall {
+func (mr *MockECNHandlerMockRecorder) SentPacket(arg0, arg1, arg2 any) *MockECNHandlerSentPacketCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SentPacket", reflect.TypeOf((*MockECNHandler)(nil).SentPacket), arg0, arg1)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SentPacket", reflect.TypeOf((*MockECNHandler)(nil).SentPacket), arg0, arg1, arg2)
 	return &MockECNHandlerSentPacketCall{Call: call}
 }
 
@@ -177,13 +214,13 @@ func (c *MockECNHandlerSentPacketCall) Return() *MockECNHandlerSentPacketCall {
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockECNHandlerSentPacketCall) Do(f func(protocol.PacketNumber, protocol.ECN)) *MockECNHandlerSentPacketCall {
+func (c *MockECNHandlerSentPacketCall) Do(f func(monotime.Time, protocol.PacketNumber, protocol.ECN)) *MockECNHandlerSentPacketCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockECNHandlerSentPacketCall) DoAndReturn(f func(protocol.PacketNumber, protocol.ECN)) *MockECNHandlerSentPacketCall {
+func (c *MockECNHandlerSentPacketCall) DoAndReturn(f func(monotime.Time, protocol.PacketNumber, protocol.ECN)) *MockECNHandlerSentPacketCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

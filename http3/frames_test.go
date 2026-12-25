@@ -60,9 +60,22 @@ func testFrameParserEOF(t *testing.T, data []byte) {
 	for i := range data {
 		b := make([]byte, i)
 		copy(b, data[:i])
-		fp := frameParser{r: bytes.NewReader(b)}
+		var closeCode quic.ApplicationErrorCode
+		fp := frameParser{
+			r: bytes.NewReader(b),
+			closeConn: func(code quic.ApplicationErrorCode, _ string) error {
+				closeCode = code
+				return nil
+			},
+		}
 		_, err := fp.ParseNext(nil)
-		require.ErrorIs(t, err, io.EOF)
+		if i == 0 {
+			require.ErrorIs(t, err, io.EOF)
+			continue
+		}
+		// a stream must not end inside a frame
+		require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+		require.Equal(t, quic.ApplicationErrorCode(ErrCodeFrameError), closeCode)
 	}
 }
 
@@ -118,18 +131,22 @@ func TestParserUnknownFrameType(t *testing.T) {
 	hf := &headersFrame{Length: 3}
 	data = hf.Append(data)
 	data = append(data, []byte("foo")...)
+	testFrameParserEOF(t, data[:11]) // the first unknown frame
 
-	r := bytes.NewReader(data)
-	fp := frameParser{r: r}
-	f, err := fp.ParseNext(nil)
+	fp := frameParser{r: bytes.NewReader(data)}
+	var eventRecorder events.Recorder
+	f, err := fp.ParseNext(&eventRecorder)
 	require.NoError(t, err)
 	require.IsType(t, &headersFrame{}, f)
 	hf = f.(*headersFrame)
 	require.Equal(t, uint64(3), hf.Length)
 	payload := make([]byte, 3)
-	_, err = io.ReadFull(r, payload)
+	_, err = io.ReadFull(&fp, payload)
 	require.NoError(t, err)
 	require.Equal(t, []byte("foo"), payload)
+	logged := eventRecorder.Events(qlog.FrameParsed{})
+	require.Equal(t, qlog.RawInfo{Length: 11, PayloadLength: 6}, logged[0].(qlog.FrameParsed).Raw)
+	require.Equal(t, qlog.RawInfo{Length: 8, PayloadLength: 3}, logged[1].(qlog.FrameParsed).Raw)
 }
 
 func TestParserUnsupportedFrameTypes(t *testing.T) {
@@ -152,8 +169,7 @@ func TestParserUnsupportedFrameTypes(t *testing.T) {
 			data = df.Append(data)
 			data = append(data, []byte("foo")...)
 
-			r := bytes.NewReader(data)
-			fp := frameParser{streamID: 42, r: r}
+			fp := frameParser{streamID: 42, r: bytes.NewReader(data)}
 
 			f, err := fp.ParseNext(&eventRecorder)
 			require.NoError(t, err)
@@ -161,7 +177,7 @@ func TestParserUnsupportedFrameTypes(t *testing.T) {
 			df = f.(*dataFrame)
 			require.Equal(t, uint64(3), df.Length)
 			payload := make([]byte, 3)
-			_, err = io.ReadFull(r, payload)
+			_, err = io.ReadFull(&fp, payload)
 			require.NoError(t, err)
 			require.Equal(t, []byte("foo"), payload)
 
@@ -171,7 +187,7 @@ func TestParserUnsupportedFrameTypes(t *testing.T) {
 				[]qlogwriter.Event{
 					qlog.FrameParsed{
 						StreamID: 42,
-						Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: 6},
+						Raw:      qlog.RawInfo{Length: headerLen + 6, PayloadLength: 6},
 						Frame:    qlog.Frame{Frame: tc.qf},
 					},
 					qlog.FrameParsed{
@@ -191,7 +207,7 @@ func TestParserHeadersFrame(t *testing.T) {
 	data = quicvarint.Append(data, 0x1337)
 	fp := frameParser{r: bytes.NewReader(data)}
 
-	// incomplete data results in an io.EOF
+	// incomplete data results in an io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	// parse
@@ -212,7 +228,7 @@ func TestDataFrame(t *testing.T) {
 	data = quicvarint.Append(data, 0x1337)
 	fp := frameParser{r: bytes.NewReader(data)}
 
-	// incomplete data results in an io.EOF
+	// incomplete data results in an io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	// parse
@@ -235,23 +251,32 @@ func appendSetting(b []byte, key, value uint64) []byte {
 }
 
 func TestParserSettingsFrame(t *testing.T) {
+	var eventRecorder events.Recorder
 	settings := appendSetting(nil, 13, 37)
 	settings = appendSetting(settings, 0xdead, 0xbeef)
 	data := quicvarint.Append(nil, 4) // type byte
 	data = quicvarint.Append(data, uint64(len(settings)))
 	data = append(data, settings...)
 
-	// incomplete data results in an io.EOF
+	// incomplete data results in an io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	fp := frameParser{r: bytes.NewReader(data)}
-	frame, err := fp.ParseNext(nil)
+	frame, err := fp.ParseNext(&eventRecorder)
 	require.NoError(t, err)
 	require.IsType(t, &settingsFrame{}, frame)
 	sf := frame.(*settingsFrame)
 	require.Len(t, sf.Other, 2)
 	require.Equal(t, uint64(37), sf.Other[uint64(13)])
 	require.Equal(t, uint64(0xbeef), sf.Other[uint64(0xdead)])
+	logged := eventRecorder.Events(qlog.FrameParsed{})
+	require.Len(t, logged, 1)
+	require.Equal(t, qlog.SettingsFrame{
+		MaxFieldSectionSize: -1,
+		Datagram:            -1,
+		ExtendedConnect:     -1,
+		Other:               map[uint64]uint64{13: 37, 0xdead: 0xbeef},
+	}, logged[0].(qlog.FrameParsed).Frame.Frame)
 
 	// write and parse
 	fp = frameParser{r: bytes.NewReader(sf.Append(nil))}
@@ -296,9 +321,9 @@ func TestParserSettingsFrameDuplicateSettings(t *testing.T) {
 			data := quicvarint.Append(nil, 4) // type byte
 			data = quicvarint.Append(data, uint64(len(settings)))
 			data = append(data, settings...)
-			fp := frameParser{r: bytes.NewReader(data)}
+			fp := frameParser{r: bytes.NewReader(data), closeConn: func(quic.ApplicationErrorCode, string) error { return nil }}
 			_, err := fp.ParseNext(nil)
-			require.EqualError(t, err, fmt.Sprintf("duplicate setting: %d", tc.num))
+			require.EqualError(t, err, fmt.Sprintf("http3: SETTINGS error: duplicate setting: %d", tc.num))
 		})
 	}
 }
@@ -341,31 +366,33 @@ func testParserSettingsFrameMaxFieldSectionSize(t *testing.T, present bool) {
 
 func TestParserSettingsFrameDatagram(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) {
-		testParserSettingsFrameDatagram(t, true)
+		testParserSettingsFrameDatagram(t, 1)
 	})
 	t.Run("disabled", func(t *testing.T) {
-		testParserSettingsFrameDatagram(t, false)
+		testParserSettingsFrameDatagram(t, 0)
 	})
 }
 
-func testParserSettingsFrameDatagram(t *testing.T, enabled bool) {
-	var settings []byte
-	switch enabled {
-	case true:
-		settings = appendSetting(nil, settingDatagram, 1)
-	case false:
-		settings = appendSetting(nil, settingDatagram, 0)
-	}
+func testParserSettingsFrameDatagram(t *testing.T, val uint64) {
+	var eventRecorder events.Recorder
+	settings := appendSetting(nil, settingDatagram, val)
 	data := quicvarint.Append(nil, 4) // type byte
 	data = quicvarint.Append(data, uint64(len(settings)))
 	data = append(data, settings...)
 
 	fp := frameParser{r: bytes.NewReader(data)}
-	f, err := fp.ParseNext(nil)
+	f, err := fp.ParseNext(&eventRecorder)
 	require.NoError(t, err)
 	require.IsType(t, &settingsFrame{}, f)
 	sf := f.(*settingsFrame)
-	require.Equal(t, enabled, sf.Datagram)
+	require.Equal(t, val == 1, sf.Datagram)
+	logged := eventRecorder.Events(qlog.FrameParsed{})
+	require.Len(t, logged, 1)
+	require.Equal(t, qlog.SettingsFrame{
+		MaxFieldSectionSize: -1,
+		Datagram:            int64(val),
+		ExtendedConnect:     -1,
+	}, logged[0].(qlog.FrameParsed).Frame.Frame)
 
 	fp = frameParser{r: bytes.NewReader(sf.Append(nil))}
 	f2, err := fp.ParseNext(nil)
@@ -379,38 +406,54 @@ func TestParserSettingsFrameDatagramInvalidValue(t *testing.T) {
 	data := quicvarint.Append(nil, 4) // type byte
 	data = quicvarint.Append(data, uint64(len(settings)))
 	data = append(data, settings...)
-	fp := frameParser{r: bytes.NewReader(data)}
+	fp := frameParser{r: bytes.NewReader(data), closeConn: func(quic.ApplicationErrorCode, string) error { return nil }}
 	_, err := fp.ParseNext(nil)
-	require.EqualError(t, err, "invalid value for SETTINGS_H3_DATAGRAM: 1337")
+	require.EqualError(t, err, "http3: SETTINGS error: invalid value for SETTINGS_H3_DATAGRAM: 1337")
+}
+
+func TestParserSettingsFrameReservedSetting(t *testing.T) {
+	var closeCode quic.ApplicationErrorCode
+	fp := frameParser{
+		r: bytes.NewReader((&settingsFrame{Other: map[uint64]uint64{2: 0}}).Append(nil)),
+		closeConn: func(code quic.ApplicationErrorCode, _ string) error {
+			closeCode = code
+			return nil
+		},
+	}
+	_, err := fp.ParseNext(nil)
+	require.EqualError(t, err, "http3: SETTINGS error: reserved setting: 0x2")
+	require.Equal(t, quic.ApplicationErrorCode(ErrCodeSettingsError), closeCode)
 }
 
 func TestParserSettingsFrameExtendedConnect(t *testing.T) {
 	t.Run("enabled", func(t *testing.T) {
-		testParserSettingsFrameExtendedConnect(t, true)
+		testParserSettingsFrameExtendedConnect(t, 1)
 	})
 	t.Run("disabled", func(t *testing.T) {
-		testParserSettingsFrameExtendedConnect(t, false)
+		testParserSettingsFrameExtendedConnect(t, 0)
 	})
 }
 
-func testParserSettingsFrameExtendedConnect(t *testing.T, enabled bool) {
-	var settings []byte
-	switch enabled {
-	case true:
-		settings = appendSetting(nil, settingExtendedConnect, 1)
-	case false:
-		settings = appendSetting(nil, settingExtendedConnect, 0)
-	}
+func testParserSettingsFrameExtendedConnect(t *testing.T, val uint64) {
+	var eventRecorder events.Recorder
+	settings := appendSetting(nil, settingExtendedConnect, val)
 	data := quicvarint.Append(nil, 4) // type byte
 	data = quicvarint.Append(data, uint64(len(settings)))
 	data = append(data, settings...)
 
 	fp := frameParser{r: bytes.NewReader(data)}
-	f, err := fp.ParseNext(nil)
+	f, err := fp.ParseNext(&eventRecorder)
 	require.NoError(t, err)
 	require.IsType(t, &settingsFrame{}, f)
 	sf := f.(*settingsFrame)
-	require.Equal(t, enabled, sf.ExtendedConnect)
+	require.Equal(t, val == 1, sf.ExtendedConnect)
+	logged := eventRecorder.Events(qlog.FrameParsed{})
+	require.Len(t, logged, 1)
+	require.Equal(t, qlog.SettingsFrame{
+		MaxFieldSectionSize: -1,
+		Datagram:            -1,
+		ExtendedConnect:     int64(val),
+	}, logged[0].(qlog.FrameParsed).Frame.Frame)
 
 	fp = frameParser{r: bytes.NewReader(sf.Append(nil))}
 	f2, err := fp.ParseNext(nil)
@@ -424,9 +467,9 @@ func TestParserSettingsFrameExtendedConnectInvalidValue(t *testing.T) {
 	data := quicvarint.Append(nil, 4) // type byte
 	data = quicvarint.Append(data, uint64(len(settings)))
 	data = append(data, settings...)
-	fp := frameParser{r: bytes.NewReader(data)}
+	fp := frameParser{r: bytes.NewReader(data), closeConn: func(quic.ApplicationErrorCode, string) error { return nil }}
 	_, err := fp.ParseNext(nil)
-	require.EqualError(t, err, "invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: 1337")
+	require.EqualError(t, err, "http3: SETTINGS error: invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: 1337")
 }
 
 func TestParserGoAwayFrame(t *testing.T) {
@@ -434,7 +477,7 @@ func TestParserGoAwayFrame(t *testing.T) {
 	data = quicvarint.Append(data, uint64(quicvarint.Len(100)))
 	data = quicvarint.Append(data, 100)
 
-	// incomplete data results in an io.EOF
+	// incomplete data results in an io.ErrUnexpectedEOF
 	testFrameParserEOF(t, data)
 
 	fp := frameParser{r: bytes.NewReader(data)}
@@ -448,6 +491,20 @@ func TestParserGoAwayFrame(t *testing.T) {
 	f2, err := fp.ParseNext(nil)
 	require.NoError(t, err)
 	require.Equal(t, f, f2)
+}
+
+func TestParserMalformedPayload(t *testing.T) {
+	for _, data := range [][]byte{
+		{4, 1, 64},   // SETTINGS: the payload ends inside an identifier
+		{4, 1, 1},    // SETTINGS: the value is missing
+		{7, 0},       // GOAWAY: empty
+		{7, 2, 1, 0}, // GOAWAY: a byte after the stream ID
+		{7, 9},       // GOAWAY: longer than the longest varint
+		append(quicvarint.Append(nil, 0xf0700), 0), // PRIORITY_UPDATE: empty
+	} {
+		_, err := (&frameParser{r: bytes.NewReader(data)}).ParseNext(nil)
+		require.ErrorContains(t, err, "inconsistent length")
+	}
 }
 
 func TestParserPriorityUpdateFrame(t *testing.T) {
@@ -517,7 +574,7 @@ func FuzzFrameParser(f *testing.F) {
 
 			switch f := fr.(type) {
 			case *dataFrame:
-				if _, err := io.CopyN(io.Discard, fp.r, int64(f.Length)); err != nil {
+				if _, err := io.Copy(io.Discard, &fp); err != nil {
 					return
 				}
 			case *headersFrame:
@@ -525,7 +582,7 @@ func FuzzFrameParser(f *testing.F) {
 				if f.headerLen < 2 || f.headerLen > frameHeaderLen {
 					t.Fatalf("HEADERS: headerLen %d outside [2, %d]", f.headerLen, frameHeaderLen)
 				}
-				if _, err := io.CopyN(io.Discard, fp.r, int64(f.Length)); err != nil {
+				if _, err := io.Copy(io.Discard, &fp); err != nil {
 					return
 				}
 			case *settingsFrame:

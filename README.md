@@ -21,6 +21,61 @@ A retired HTTP/3 connection can finish active requests and uploads. Applications
 can opt into a single connection window increase with
 `Config.ReserveConnectionWindowIncrease()` before dialing or listening.
 
+The QUIC adapter calls uTLS through a Go module. The implementation and
+session APIs still live in the separate `cppla/utls` repository, which Moto
+and AutoCAR also use for HTTP/2. Builds with both published pins need no
+local uTLS checkout. Keep the uTLS pin identical in the main module and the
+nested test modules when updating it.
+
+## Changes from the v0.67.0 port
+
+The transport and HTTP/3 code now incorporate changes from
+[quic-go v0.67.0](https://github.com/quic-go/quic-go/tree/a5535ff8c5dc8ebbd030f62134720f7cbab85353).
+This is a selective source port. The module path, history and fork-specific
+APIs remain independent of the upstream tag.
+
+- NewReno is the default. `Config.CongestionControl` can select experimental
+  Prague on ECN-capable sockets. `Conn.SetCongestionControl` still accepts a
+  custom controller. Reinstall it after migration if needed, using the current
+  `Conn.InitialPacketSize()`. The initial size tracks the automatic 1200-byte
+  fallback and path changes.
+- QUIC v1 and v2 carry version information (RFC 9368). The transport includes
+  upstream ACK handling, ECN feedback, stream priority, flow-controlled writes,
+  partial resets and per-path loss recovery. The fork retains its receive gap
+  tree, early credit return and optional one-time connection window reserve.
+- Equal-priority incremental streams keep their rotation across connection
+  window updates. Opening a queued stream respects existing grants.
+  Re-probing a transport after closing its previous path updates the
+  receiver used to route path responses.
+- HTTP/3 handles informational responses, CONNECT tunnels, trailers, header
+  deadlines and GOAWAY retries alongside the fork's shared dial cancellation,
+  stream handoff and partial-write handling. The [comparison suite](benchmarks/compare/)
+  exercises both client APIs and uses a separate official server process
+  for timed workloads.
+
+### Upgrading callers
+
+- The default initial stream and connection receive windows here are 2 MiB
+  and 3 MiB. Set explicit limits when comparing deployments.
+- When `RequireStreamCreditRelease` is enabled, call `ReleaseStreamCredit`
+  for each accepted stream, including streams taken by `Server.StreamDispatcher`.
+  The peer regains a slot after completion **and** release. HTTP/3 releases
+  the streams it processes itself, including rejected requests.
+- `HTTPStreamer.HTTPStream` still flushes response headers by default. With
+  `Server.ManualHTTPStreamFlush`, flush explicitly using
+  `http.NewResponseController(w).Flush()` and check the result before sending
+  tunnel data. Successful CONNECT responses omit `Content-Length`. A clean
+  response FIN can leave a request upload open.
+- qlog now uses the upstream `quic-16` and `http3-16` event schemas. Update
+  filters such as `transport:packet_sent` to `quic:packet_sent`. Check the
+  new loss-timer events, tuple fields and numeric HTTP/3 settings if you
+  consume typed events. The `qlogwriter.Trace` interface requires only
+  `AddProducer`. To inspect schema support, use the optional
+  `interface{ SupportsSchemas(string) bool }` on the concrete trace.
+  `qlog.DefaultConnectionTracer` includes registered HTTP/3 events. The older
+  tracer helpers and four-argument `NewConnectionFileSeq` remain callable.
+  Extra schemas apply only to the trace that requests them.
+
 ## Source history and implementation notes
 
 This project retains the history and MIT license of its starting point,
@@ -143,7 +198,8 @@ behavior and make no claims about matching a particular browser.
 
 Run `go mod verify`, `go mod tidy -diff`, `go build ./...`, and the unit and
 race suites. Check both QUIC versions in `integrationtests/self` and the
-separate modules in `integrationtests/fips` and `integrationtests/gomodvendor`.
+separate modules in `integrationtests/fips`, `integrationtests/gomodvendor`, and
+[`benchmarks/compare`](benchmarks/compare/README.md).
 Check handshake, cancellation, shutdown and flow control in consumers too.
 
 Review changes against the original quic-go and uTLS source revisions.

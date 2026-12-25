@@ -15,11 +15,11 @@ import (
 
 func newStreamDrainConn(t *testing.T) *Conn {
 	t.Helper()
-	c := &Conn{framer: newFramer(nil)}
-	c.streamsMap = newStreamsMap(t.Context(), c, c.queueControlFrame,
+	c := &Conn{framer: newTestFramer()}
+	c.streamsMap = newStreamsMap(t.Context(), c, c.updateStreamsBlocked, c.queueMaxStreams,
 		func(id protocol.StreamID) *streamFlowController {
 			return newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount)
-		}, 1, 1, protocol.PerspectiveClient)
+		}, 1, 1, false, protocol.PerspectiveClient)
 	c.streamsMap.HandleTransportParameters(&wire.TransportParameters{MaxBidiStreamNum: 64, MaxUniStreamNum: 1})
 
 	return c

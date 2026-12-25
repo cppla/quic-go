@@ -46,7 +46,7 @@ func TestReceivedMessageLength(t *testing.T) {
 				raw.EXPECT().CancelRead(quic.StreamErrorCode(ErrCodeMessageError))
 				raw.EXPECT().CancelWrite(quic.StreamErrorCode(ErrCodeMessageError))
 			}
-			body := newRequestBody(newStream(raw, nil, nil, nil, nil), tc.length, t.Context(), nil, nil)
+			body := newRequestBody(newStream(raw, nil, nil, nil), tc.length, nil, t.Context(), nil, nil)
 			got, err := io.ReadAll(body)
 			require.Equal(t, tc.want, string(got))
 			require.ErrorIs(t, err, tc.err)
@@ -112,7 +112,8 @@ func TestResponseMessageLength(t *testing.T) {
 				raw.EXPECT().CancelRead(quic.StreamErrorCode(ErrCodeMessageError))
 				raw.EXPECT().CancelWrite(quic.StreamErrorCode(ErrCodeMessageError))
 			}
-			stream := newRequestStream(newStream(raw, nil, nil, nil, nil), newRequestWriter(), nil, qpack.NewDecoder(), false, 4096, &http.Response{})
+			conn := &rawConn{decoder: qpack.NewDecoder(), maxFieldSectionSize: 4096}
+			stream := newRequestStream(newStream(raw, conn, nil, nil), conn, newRequestWriter(), nil, false)
 			req, err := http.NewRequest(tc.method, "https://example.org", nil)
 			require.NoError(t, err)
 			require.NoError(t, stream.SendRequestHeader(req))

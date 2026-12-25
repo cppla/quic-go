@@ -3,7 +3,6 @@ package http3
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptrace"
@@ -80,7 +79,7 @@ func TestTransportCloseIdlePendingUploadFIN(t *testing.T) {
 			// clearing the HTTP/3 stream and calling the QUIC stream's Close.
 			// The upload goroutine resumes at Close after WroteRequest returns.
 			hstr := resp.Body.(*hijackableBody).body.str.datagramStream.(*stateTrackingStream)
-			hstr.closeSend(errors.New("write on closed stream"))
+			hstr.closeSend()
 			tr.CloseIdleConnections()
 			require.NoError(t, client.Context().Err(), "closed the connection before the upload FIN")
 			tr.mutex.Lock()

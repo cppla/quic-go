@@ -39,7 +39,7 @@ func TestRequestBodyContiguousFrames(t *testing.T) {
 					return len(b), nil
 				}}
 				var log events.Recorder
-				str := &RequestStream{str: &Stream{datagramStream: raw, qlogger: &log}, sentRequest: true}
+				str := &RequestStream{str: &Stream{datagramStream: raw, conn: &rawConn{qloggerProducers: 1}, qlogger: &log}, sentRequest: true}
 				n, err := copyRequestBody(str, &cancelingReader{str: str, r: src}, length)
 				require.NoError(t, err)
 				want := size

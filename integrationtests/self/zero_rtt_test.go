@@ -211,7 +211,12 @@ func Test0RTTTransfer(t *testing.T) {
 		zeroRTTPackets := counter.getRcvd0RTTPacketNumbers()
 		t.Logf("received %d 0-RTT packets", len(zeroRTTPackets))
 		require.Greater(t, num0RTT, 20)
-		require.Contains(t, zeroRTTPackets, protocol.PacketNumber(0))
+		require.Len(t, zeroRTTPackets, num0RTT)
+		for _, p := range counter.getRcvdLongHeaderPackets() {
+			for _, f := range p.frames {
+				require.IsNotType(t, &qlog.NewConnectionIDFrame{}, f.Frame)
+			}
+		}
 	})
 }
 
@@ -1045,7 +1050,6 @@ func Test0RTTPacketQueueing(t *testing.T) {
 		}
 		clientConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001}, settings)
 		serverConn := n.NewEndpoint(serverAddr, settings)
-		require.NoError(t, n.Start())
 		defer func() {
 			require.NoError(t, clientConn.Close())
 			require.NoError(t, serverConn.Close())
@@ -1090,7 +1094,7 @@ func Test0RTTPacketQueueing(t *testing.T) {
 			}
 		}
 		require.Less(t, int(dataSent), 6000)
-		require.Equal(t, protocol.PacketNumber(0), zeroRTTPackets[0])
+		require.Greater(t, zeroRTTPackets[0], counter.getRcvdLongHeaderPackets()[0].hdr.PacketNumber)
 	})
 }
 

@@ -144,3 +144,22 @@ func TestRTTStatsResetForPathMigration(t *testing.T) {
 	require.Equal(t, 10*time.Millisecond, rttStats.SmoothedRTT())
 	require.Equal(t, 10*time.Millisecond, rttStats.LatestRTT())
 }
+
+// A custom congestion controller can read its provider from the goroutine
+// installing it while the connection handles an ACK or switches paths.
+func TestRTTStatsProviderConcurrentReads(t *testing.T) {
+	r := NewRTTStats()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 1000 {
+			r.ResetForPathMigration()
+			r.UpdateRTT(time.Millisecond, 0)
+		}
+	}()
+	for range 1000 {
+		require.Positive(t, r.PTO(true))
+		_ = r.HasMeasurement()
+	}
+	<-done
+}

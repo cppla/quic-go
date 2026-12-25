@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -192,6 +193,26 @@ func TestServerRequestHandling(t *testing.T) {
 		require.Equal(t, hfs[":status"], []string{"418"})
 		require.Equal(t, []byte("foobar"), body)
 	})
+
+	t.Run("POST request with fewer body bytes than announced", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "https://www.example.com", bytes.NewBuffer([]byte("foo")))
+		req.ContentLength = 6
+		client, server := newConnPair(t)
+		str, err := client.OpenStream()
+		require.NoError(t, err)
+		_, err = str.Write(encodeRequest(t, req))
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+		readErr := make(chan error, 1)
+		s := &Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, err := io.ReadAll(r.Body)
+			readErr <- err
+		})}
+		go s.ServeQUICConn(server)
+		defer s.Close()
+		expectStreamReadReset(t, str, quic.StreamErrorCode(ErrCodeMessageError))
+		require.ErrorIs(t, <-readErr, io.ErrUnexpectedEOF)
+	})
 }
 
 func testServerRequestHandling(t *testing.T,
@@ -227,15 +248,21 @@ func testServerRequestHandling(t *testing.T,
 	return hfs, content
 }
 
-func TestServerFirstFrameNotHeaders(t *testing.T) {
+func TestServerInvalidFirstFrame(t *testing.T) {
+	t.Run("not a HEADERS frame", func(t *testing.T) {
+		testServerInvalidFirstFrame(t, getDataFrame([]byte("foobar")), ErrCodeFrameUnexpected)
+	})
+	t.Run("truncated HEADERS frame", func(t *testing.T) {
+		testServerInvalidFirstFrame(t, (&headersFrame{Length: 10}).Append(nil), ErrCodeFrameError)
+	})
+}
+
+func testServerInvalidFirstFrame(t *testing.T, data []byte, expectedErr ErrCode) {
 	clientConn, serverConn := newConnPair(t)
 	str, err := clientConn.OpenStream()
 	require.NoError(t, err)
 
-	var buf bytes.Buffer
-	buf.Write((&dataFrame{Length: 6}).Append(nil))
-	buf.Write([]byte("foobar"))
-	_, err = str.Write(buf.Bytes())
+	_, err = str.Write(data)
 	require.NoError(t, err)
 	require.NoError(t, str.Close())
 
@@ -247,7 +274,7 @@ func TestServerFirstFrameNotHeaders(t *testing.T) {
 		err := context.Cause(clientConn.Context())
 		var appErr *quic.ApplicationError
 		require.ErrorAs(t, err, &appErr)
-		require.Equal(t, quic.ApplicationErrorCode(ErrCodeFrameUnexpected), appErr.ErrorCode)
+		require.Equal(t, quic.ApplicationErrorCode(expectedErr), appErr.ErrorCode)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
 	}
@@ -349,6 +376,176 @@ func TestServerStreamResetByClient(t *testing.T) {
 	require.False(t, called)
 }
 
+func TestServerConnectHeadersAfterRequest(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	str, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = str.Write(encodeRequest(t, httptest.NewRequest(http.MethodConnect, "https://example.com", nil)))
+	require.NoError(t, err)
+	// only DATA frames are allowed on a CONNECT stream
+	_, err = writeTrailers(str, http.Header{"Foo": {"bar"}}, str.StreamID(), nil)
+	require.NoError(t, err)
+
+	go (&Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.ReadAll(r.Body) }),
+	}).ServeQUICConn(serverConn)
+
+	select {
+	case <-clientConn.Context().Done():
+		require.ErrorIs(t,
+			context.Cause(clientConn.Context()),
+			&quic.ApplicationError{Remote: true, ErrorCode: quic.ApplicationErrorCode(ErrCodeFrameUnexpected)},
+		)
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for close")
+	}
+}
+
+func TestServerRejectsDatagrams(t *testing.T) {
+	for _, method := range []string{http.MethodGet, http.MethodConnect} {
+		t.Run(method, func(t *testing.T) {
+			clientConn, serverConn := newConnPair(t, withDatagrams())
+			controlStr, err := clientConn.OpenUniStream()
+			require.NoError(t, err)
+			_, err = controlStr.Write((&settingsFrame{Datagram: true}).Append(quicvarint.Append(nil, streamTypeControlStream)))
+			require.NoError(t, err)
+			req, err := http.NewRequest(method, "https://www.example.com", nil)
+			require.NoError(t, err)
+			str, err := clientConn.OpenStream()
+			require.NoError(t, err)
+			_, err = str.Write(encodeRequest(t, req))
+			require.NoError(t, err)
+
+			handlerStarted := make(chan struct{})
+			s := &Server{
+				EnableDatagrams: true,
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					close(handlerStarted)
+					<-r.Context().Done()
+				}),
+			}
+			go s.ServeQUICConn(serverConn)
+
+			select {
+			case <-handlerStarted:
+			case <-time.After(time.Second):
+				t.Fatal("timeout")
+			}
+			require.NoError(t, clientConn.SendDatagram(quicvarint.Append(nil, uint64(str.StreamID()/4))))
+			expectStreamReadReset(t, str, quic.StreamErrorCode(ErrCodeDatagramError))
+		})
+	}
+}
+
+func TestServerDispatcherStreamCredit(t *testing.T) {
+	client, server := newConnPair(t, withServerBidiStreamLimit(1), func(o *connPairOpts) {
+		o.serverManualCredit = true
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), scaleDuration(2*time.Second))
+	defer cancel()
+	handedOff := make(chan *quic.Stream, 1)
+	s := &Server{
+		ReadHeaderTimeout: scaleDuration(50 * time.Millisecond),
+		StreamDispatcher: func(typ FrameType, str *quic.Stream, err error) (bool, error) {
+			if err != nil {
+				return false, err
+			}
+			switch typ {
+			case 0x21:
+				handedOff <- str
+				return true, nil
+			case 0x22:
+				return false, fmt.Errorf("rejected by dispatcher")
+			}
+			return false, nil
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	}
+	go s.ServeQUICConn(server)
+	open := func(data []byte) *quic.Stream {
+		t.Helper()
+		str, err := client.OpenStreamSync(ctx)
+		require.NoError(t, err)
+		deadline, _ := ctx.Deadline()
+		require.NoError(t, str.SetDeadline(deadline))
+		_, err = str.Write(data)
+		require.NoError(t, err)
+		return str
+	}
+
+	// Dispatch peeks without consuming the frame type or keeping the header deadline.
+	str := open([]byte{0x21})
+	var app *quic.Stream
+	select {
+	case app = <-handedOff:
+	case <-ctx.Done():
+		t.Fatal("dispatcher never handed off the stream")
+	}
+	time.Sleep(2 * s.ReadHeaderTimeout)
+	require.NoError(t, str.Close())
+	stopRead := context.AfterFunc(ctx, func() { app.CancelRead(0) })
+	defer stopRead()
+	data, err := io.ReadAll(app)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x21}, data)
+	require.NoError(t, app.Close())
+	_, err = io.ReadAll(str)
+	require.NoError(t, err)
+	wait, stop := context.WithTimeout(ctx, scaleDuration(50*time.Millisecond))
+	defer stop()
+	_, err = client.OpenStreamSync(wait)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	app.ReleaseStreamCredit()
+
+	// Rejected streams, incomplete frame types and HTTP requests are owned
+	// by HTTP/3. Each must return its credit so the next stream can open.
+	for _, typ := range []byte{0x22, 0x40} {
+		str = open([]byte{typ})
+		expectStreamReadReset(t, str, quic.StreamErrorCode(ErrCodeRequestIncomplete))
+		str.CancelWrite(0)
+	}
+	for range 2 {
+		str = open(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com", nil)))
+		require.NoError(t, str.Close())
+		require.Equal(t, []string{"204"}, decodeHeader(t, str)[":status"])
+		_, err := io.ReadAll(str)
+		require.NoError(t, err)
+	}
+}
+
+func TestServerReadHeaderTimeout(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	s := &Server{
+		ReadHeaderTimeout: scaleDuration(20 * time.Millisecond),
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, err := io.ReadAll(r.Body); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		}),
+	}
+	go s.ServeQUICConn(serverConn)
+	req := encodeRequest(t, httptest.NewRequest(http.MethodPost, "https://example.com", bytes.NewBufferString("foobar")))
+
+	str, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = str.Write(req[:5]) // incomplete HEADERS frame
+	require.NoError(t, err)
+	expectStreamReadReset(t, str, quic.StreamErrorCode(ErrCodeRequestIncomplete))
+
+	// the timeout doesn't apply to the request body
+	str, err = clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = str.Write(req[:len(req)-1])
+	require.NoError(t, err)
+	time.Sleep(2 * s.ReadHeaderTimeout)
+	_, err = str.Write(req[len(req)-1:])
+	require.NoError(t, err)
+	require.NoError(t, str.Close())
+	require.Equal(t, []string{"200"}, decodeHeader(t, str)[":status"])
+}
+
 func TestServerPanickingHandler(t *testing.T) {
 	t.Run("panicking handler", func(t *testing.T) {
 		logOutput := testServerPanickingHandler(t, func(w http.ResponseWriter, r *http.Request) {
@@ -387,6 +584,39 @@ func testServerPanickingHandler(t *testing.T, handler http.HandlerFunc) (logOutp
 	s.Close()
 
 	return logBuf.String()
+}
+
+func TestServerHandlerReturnsMidFrame(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	str, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = str.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+	require.NoError(t, err)
+	require.NoError(t, str.Close())
+
+	done := make(chan struct{})
+	s := &Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer close(done)
+			rc := http.NewResponseController(w)
+			// the client doesn't read the response, so the write blocks once the flow control window is used up
+			rc.SetWriteDeadline(time.Now().Add(scaleDuration(10 * time.Millisecond)))
+			w.Write(make([]byte, 10<<20))
+			// flushing succeeds, but the DATA frame is still unfinished
+			rc.SetWriteDeadline(time.Time{})
+		}),
+	}
+	go s.ServeQUICConn(serverConn)
+	defer s.Close()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+	str.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = io.ReadAll(str)
+	require.ErrorIs(t, err, &quic.StreamError{StreamID: str.StreamID(), ErrorCode: quic.StreamErrorCode(ErrCodeRequestCanceled), Remote: true})
 }
 
 func TestServerRequestHeaderTooLarge(t *testing.T) {
@@ -490,6 +720,49 @@ func TestServerRequestContext(t *testing.T) {
 	close(block)
 }
 
+func TestServerQlogClosedAfterHandlerReturns(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	str, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = str.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+	require.NoError(t, err)
+
+	handlerStarted := make(chan struct{})
+	block := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(handlerStarted)
+		<-block
+	})
+	rec := &closeTrackingRecorder{closed: make(chan struct{})}
+	conn := newRawServerConn(serverConn, false, 0, rec, nil, context.Background(), handler, http.DefaultMaxHeaderBytes)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	serverStr, err := serverConn.AcceptStream(ctx)
+	require.NoError(t, err)
+	go conn.HandleRequestStream(serverStr)
+
+	select {
+	case <-handlerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+
+	serverConn.CloseWithError(0, "")
+	select {
+	case <-rec.closed:
+		t.Fatal("qlogger closed while the handler was running")
+	case <-time.After(scaleDuration(10 * time.Millisecond)):
+	}
+
+	close(block)
+	select {
+	case <-rec.closed:
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+}
+
 func TestServerHTTPStreamHijacking(t *testing.T) {
 	clientConn, serverConn := newConnPair(t)
 	str, err := clientConn.OpenStream()
@@ -501,6 +774,10 @@ func TestServerHTTPStreamHijacking(t *testing.T) {
 	s := &Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			str := w.(HTTPStreamer).HTTPStream()
+			w.WriteHeader(http.StatusOK)
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				return
+			}
 			str.Write([]byte("foobar"))
 			str.Close()
 		}),
@@ -522,6 +799,35 @@ func TestServerHTTPStreamHijacking(t *testing.T) {
 	data, err := io.ReadAll(r)
 	require.NoError(t, err)
 	require.Equal(t, []byte("foobar"), data)
+}
+
+func TestServerHTTPStreamHijackingWithoutResponse(t *testing.T) {
+	clientConn, serverConn := newConnPair(t)
+	str, err := clientConn.OpenStream()
+	require.NoError(t, err)
+	_, err = str.Write(encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://www.example.com", nil)))
+	require.NoError(t, err)
+	require.NoError(t, str.Close())
+
+	errChan := make(chan error, 1)
+	s := &Server{
+		ManualHTTPStreamFlush: true,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			str := w.(HTTPStreamer).HTTPStream()
+			_, err := str.Write([]byte("foobar"))
+			errChan <- err
+			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))
+		}),
+	}
+	go s.ServeQUICConn(serverConn)
+
+	select {
+	case err := <-errChan:
+		require.EqualError(t, err, "http3: invalid use of Stream.Write before sending the response header")
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+	expectStreamReadReset(t, str, quic.StreamErrorCode(ErrCodeRequestRejected))
 }
 
 func getAltSvc(s *Server) (string, bool) {
@@ -555,10 +861,15 @@ func testServerAltSvcFromListenersAndConns(t *testing.T, versions []quic.Version
 		TLSConfig:  getTLSConfig(),
 		QUICConfig: &quic.Config{Versions: versions},
 	}
+	// two listeners on the same port are only announced once
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() { s.ServeListener(ln1) })
+	}
 	done1 := make(chan struct{})
 	go func() {
-		defer close(done1)
-		s.ServeListener(ln1)
+		wg.Wait()
+		close(done1)
 	}()
 	time.Sleep(scaleDuration(10 * time.Millisecond))
 	altSvc, ok := getAltSvc(s)
@@ -798,5 +1109,81 @@ func TestServerGracefulShutdown(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
 		t.Fatal("timeout")
+	}
+}
+
+func TestServerSettingsDowngradeKeepsSession(t *testing.T) {
+	s := &Server{MaxHeaderBytes: 100}
+	ss := &tls.SessionState{EarlyData: true, Extra: [][]byte{
+		settingsForSessionTicket(&settings{MaxFieldSectionSize: 101}),
+	}}
+	cfg := s.configureTLSConfig(&tls.Config{UnwrapSession: func([]byte, tls.ConnectionState) (*tls.SessionState, error) {
+		return ss, nil
+	}})
+	session, err := cfg.UnwrapSession(nil, tls.ConnectionState{})
+	require.NoError(t, err)
+	require.Same(t, ss, session)
+	require.False(t, session.EarlyData)
+}
+
+func TestServerIdleTimeoutDuringDispatch(t *testing.T) {
+	client, server := newConnPair(t)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	idle := scaleDuration(80 * time.Millisecond)
+	s := &Server{
+		IdleTimeout:       idle,
+		ReadHeaderTimeout: 10 * idle,
+		StreamDispatcher: func(_ FrameType, str *quic.Stream, err error) (bool, error) {
+			if str.StreamID() == 0 {
+				close(started)
+				select {
+				case <-release:
+				case <-t.Context().Done():
+				}
+			}
+			return false, err
+		},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNoContent)
+		}),
+	}
+	go s.ServeQUICConn(server)
+	req := encodeRequest(t, httptest.NewRequest(http.MethodGet, "https://example.com", nil))
+	send := func() *quic.Stream {
+		t.Helper()
+		str, err := client.OpenStream()
+		require.NoError(t, err)
+		require.NoError(t, str.SetDeadline(time.Now().Add(10*idle)))
+		_, err = str.Write(req)
+		require.NoError(t, err)
+		require.NoError(t, str.Close())
+		return str
+	}
+	read := func(str *quic.Stream) {
+		t.Helper()
+		require.Equal(t, []string{"204"}, decodeHeader(t, str)[":status"])
+		_, err := io.ReadAll(str)
+		require.NoError(t, err)
+	}
+	first := send()
+	select {
+	case <-started:
+	case <-time.After(5 * idle):
+		t.Fatal("dispatch never started")
+	}
+	// Finishing another HTTP request must not arm the idle timer yet.
+	read(send())
+	select {
+	case <-client.Context().Done():
+		t.Fatal("idle timeout while dispatch was in progress")
+	case <-time.After(2 * idle):
+	}
+	close(release)
+	read(first)
+	select {
+	case <-client.Context().Done():
+	case <-time.After(5 * idle):
+		t.Fatal("idle timeout did not restart after the last request")
 	}
 }

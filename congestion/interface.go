@@ -15,7 +15,7 @@ type (
 // Expose some constants from protocol that congestion control algorithms may need.
 const (
 	InitialPacketSize          = protocol.InitialPacketSize
-	MinPacingDelay             = protocol.MinPacingDelay
+	MinPacingDelay             = time.Millisecond
 	MaxPacketBufferSize        = protocol.MaxPacketBufferSize
 	MinInitialPacketSize       = protocol.MinInitialPacketSize
 	MaxCongestionWindowPackets = protocol.MaxCongestionWindowPackets

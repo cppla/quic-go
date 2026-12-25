@@ -14,9 +14,7 @@ import (
 	"time"
 
 	"github.com/apernet/quic-go"
-	"github.com/apernet/quic-go/http3/qlog"
 	"github.com/apernet/quic-go/qlogwriter"
-	"github.com/quic-go/qpack"
 )
 
 const (
@@ -52,15 +50,9 @@ type ClientConn struct {
 	conn    *quic.Conn
 	rawConn *rawConn
 
-	decoder *qpack.Decoder
-
 	// Additional HTTP/3 settings.
 	// It is invalid to specify any settings defined by RFC 9114 (HTTP/3) and RFC 9297 (HTTP Datagrams).
 	additionalSettings map[uint64]uint64
-
-	// maxResponseHeaderBytes specifies a limit on how many response bytes are
-	// allowed in the server's response header.
-	maxResponseHeaderBytes int
 
 	// disableCompression, if true, prevents the Transport from requesting compression with an
 	// "Accept-Encoding: gzip" request header when the Request contains no existing Accept-Encoding value.
@@ -91,7 +83,7 @@ func newClientConn(
 	logger *slog.Logger,
 ) *ClientConn {
 	var qlogger qlogwriter.Recorder
-	if qlogTrace := conn.QlogTrace(); qlogTrace != nil && qlogTrace.SupportsSchemas(qlog.EventSchema) {
+	if qlogTrace := conn.QlogTrace(); qlogTrace != nil {
 		qlogger = qlogTrace.AddProducer()
 	}
 	c := &ClientConn{
@@ -101,18 +93,16 @@ func newClientConn(
 		maxStreamID:        invalidStreamID,
 		logger:             logger,
 		qlogger:            qlogger,
-		decoder:            qpack.NewDecoder(),
 	}
 	c.goAwayCtx, c.goAwayCancel = context.WithCancel(context.Background())
 	if maxResponseHeaderBytes <= 0 {
-		c.maxResponseHeaderBytes = defaultMaxResponseHeaderBytes
-	} else {
-		c.maxResponseHeaderBytes = maxResponseHeaderBytes
+		maxResponseHeaderBytes = defaultMaxResponseHeaderBytes
 	}
 	c.requestWriter = newRequestWriter()
 	c.rawConn = newRawConn(
 		conn,
 		enableDatagrams,
+		maxResponseHeaderBytes,
 		c.onStreamsEmpty,
 		c.handleControlStream,
 		qlogger,
@@ -123,7 +113,7 @@ func newClientConn(
 		_, err := c.rawConn.openControlStream(&settingsFrame{
 			Datagram:            enableDatagrams,
 			Other:               additionalSettings,
-			MaxFieldSectionSize: int64(c.maxResponseHeaderBytes),
+			MaxFieldSectionSize: int64(maxResponseHeaderBytes),
 		})
 		if err != nil {
 			if c.logger != nil {
@@ -138,16 +128,10 @@ func newClientConn(
 
 // OpenRequestStream opens a new request stream on the HTTP/3 connection.
 func (c *ClientConn) OpenRequestStream(ctx context.Context) (*RequestStream, error) {
-	return c.openRequestStream(ctx, c.requestWriter, nil, c.disableCompression, c.maxResponseHeaderBytes)
+	return c.openRequestStream(ctx, nil)
 }
 
-func (c *ClientConn) openRequestStream(
-	ctx context.Context,
-	requestWriter *requestWriter,
-	reqDone chan<- struct{},
-	disableCompression bool,
-	maxHeaderBytes int,
-) (*RequestStream, error) {
+func (c *ClientConn) openRequestStream(ctx context.Context, reqDone chan<- struct{}) (*RequestStream, error) {
 	// RFC 9114 Section 5.2 prohibits opening any new request streams after GOAWAY.
 	// The stream ID only identifies requests that were already in flight and might still be processed.
 	if c.goAwayCtx.Err() != nil {
@@ -176,23 +160,13 @@ func (c *ClientConn) openRequestStream(
 		return nil, errGoAway
 	}
 
-	rsp := &http.Response{}
 	trace := httptrace.ContextClientTrace(ctx)
 	return newRequestStream(
-		newStream(hstr, c.rawConn, trace, func(r io.Reader, hf *headersFrame) error {
-			hdr, err := decodeTrailers(r, hf, maxHeaderBytes, c.decoder, c.qlogger, str.StreamID())
-			if err != nil {
-				return err
-			}
-			rsp.Trailer = hdr
-			return nil
-		}, c.qlogger),
-		requestWriter,
+		newStream(hstr, c.rawConn, trace, c.qlogger),
+		c.rawConn,
+		c.requestWriter,
 		reqDone,
-		c.decoder,
-		disableCompression,
-		maxHeaderBytes,
-		rsp,
+		c.disableCompression,
 	), nil
 }
 
@@ -240,7 +214,7 @@ func (c *ClientConn) handleControlStream(str *quic.ReceiveStream, fp *frameParse
 	}
 }
 
-func (c *ClientConn) hasActiveStreams() bool { return c.rawConn.hasActiveStreams() }
+func (c *ClientConn) hasActiveStreams() bool { return c.rawConn.HasActiveStreams() }
 
 // retire stops new opens. It is called for GOAWAY and after the transport
 // has evicted a connection and the last RoundTrip has returned.
@@ -289,7 +263,7 @@ func closeRequestBody(req *http.Request) {
 	}
 }
 
-// waitFor waits for the handshake or the server's SETTINGS before opening a request stream.
+// waitFor waits for the handshake before opening a request stream.
 func (c *ClientConn) waitFor(ctx context.Context, ready <-chan struct{}) error {
 	// On an established connection, let openRequestStream report a closed connection
 	// so the Transport can retry the request.
@@ -343,25 +317,18 @@ func (c *ClientConn) roundTrip(req *http.Request) (rsp *http.Response, err error
 		}
 	}
 
-	// It is only possible to send an Extended CONNECT request once the SETTINGS were received.
-	// See section 3 of RFC 8441.
+	// Don't open a stream for an Extended CONNECT request the server didn't enable.
 	if isExtendedConnectRequest(req) {
-		if err := c.waitFor(req.Context(), c.rawConn.ReceivedSettings()); err != nil {
+		if err := c.rawConn.WaitForExtendedConnect(req.Context()); err != nil {
 			return nil, err
-		}
-		if !c.rawConn.Settings().EnableExtendedConnect {
-			return nil, errors.New("http3: server didn't enable Extended CONNECT")
 		}
 	}
 
+	c.rawConn.AddQlogProducer()
+	defer c.rawConn.RemoveQlogProducer()
+
 	reqDone := make(chan struct{})
-	str, err := c.openRequestStream(
-		req.Context(),
-		c.requestWriter,
-		reqDone,
-		c.disableCompression,
-		c.maxResponseHeaderBytes,
-	)
+	str, err := c.openRequestStream(req.Context(), reqDone)
 	if err != nil {
 		return nil, &errConnUnusable{e: err}
 	}
@@ -636,10 +603,7 @@ func (c *ClientConn) doRequest(req *http.Request, str *RequestStream) (*http.Res
 			return nil, err
 		}
 		resCode := res.StatusCode
-		is1xx := 100 <= resCode && resCode <= 199
-		// treat 101 as a terminal status, see https://github.com/golang/go/issues/26161
-		is1xxNonTerminal := is1xx && resCode != http.StatusSwitchingProtocols
-		if is1xxNonTerminal {
+		if 100 <= resCode && resCode <= 199 {
 			num1xx++
 			if num1xx > max1xxResponses {
 				str.CancelRead(quic.StreamErrorCode(ErrCodeExcessiveLoad))

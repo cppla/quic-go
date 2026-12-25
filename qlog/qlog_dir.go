@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/apernet/quic-go/internal/utils"
@@ -14,23 +13,23 @@ import (
 )
 
 // EventSchema is the qlog event schema for QUIC
-const EventSchema = "urn:ietf:params:qlog:events:quic-12"
+const EventSchema = "urn:ietf:params:qlog:events:quic-16"
+
+func init() {
+	qlogwriter.RegisterEventSchema(EventSchema)
+}
 
 // DefaultConnectionTracer creates a qlog file in the qlog directory specified by the QLOGDIR environment variable.
 // File names are <odcid>_<perspective>.sqlog.
 // Returns nil if QLOGDIR is not set.
-func DefaultConnectionTracer(_ context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace {
-	return defaultConnectionTracerWithSchemas(isClient, connID, []string{EventSchema})
+func DefaultConnectionTracer(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace {
+	return DefaultConnectionTracerWithSchemas(ctx, isClient, connID, nil)
 }
 
+// DefaultConnectionTracerWithSchemas adds trace-local schemas to the registered
+// schemas. For schemas used by every trace, use [qlogwriter.RegisterEventSchema]
+// at package initialization.
 func DefaultConnectionTracerWithSchemas(_ context.Context, isClient bool, connID ConnectionID, eventSchemas []string) qlogwriter.Trace {
-	if !slices.Contains(eventSchemas, EventSchema) {
-		eventSchemas = append([]string{EventSchema}, eventSchemas...)
-	}
-	return defaultConnectionTracerWithSchemas(isClient, connID, eventSchemas)
-}
-
-func defaultConnectionTracerWithSchemas(isClient bool, connID ConnectionID, eventSchemas []string) qlogwriter.Trace {
 	qlogDir := os.Getenv("QLOGDIR")
 	if qlogDir == "" {
 		return nil

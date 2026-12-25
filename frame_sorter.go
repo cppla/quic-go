@@ -6,13 +6,8 @@ import (
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/utils"
 	"github.com/apernet/quic-go/internal/utils/tree"
+	"github.com/apernet/quic-go/internal/wire"
 )
-
-// byteInterval is an interval from one ByteCount to the other
-type byteInterval struct {
-	Start protocol.ByteCount
-	End   protocol.ByteCount
-}
 
 type frameSorterEntry struct {
 	Data   []byte
@@ -179,7 +174,7 @@ func (s *frameSorter) push(data []byte, offset protocol.ByteCount, doneCb func()
 		}
 	}
 
-	if wasCut && len(data) < protocol.MinStreamFrameBufferSize {
+	if wasCut && len(data) < wire.MinStreamFrameBufferSize {
 		newData := make([]byte, len(data))
 		copy(newData, data)
 		data = newData
@@ -236,7 +231,12 @@ func (s *frameSorter) discard() {
 	s.gapTree = nil
 }
 
-// HasMoreData says if there is any more data queued at *any* offset.
+// ReadPos returns the offset of the next byte to pop.
+func (s *frameSorter) ReadPos() protocol.ByteCount {
+	return s.readPos
+}
+
+// HasMoreData reports whether data is queued at any offset.
 func (s *frameSorter) HasMoreData() bool {
 	return len(s.queue) > 0
 }

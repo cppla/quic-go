@@ -3,6 +3,7 @@ package http3
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/textproto"
@@ -19,6 +20,12 @@ import (
 // HTTPStreamer allows an HTTP handler to take over an HTTP/3 stream.
 // It is implemented by the [http.ResponseWriter] passed to HTTP/3 handlers.
 // When a stream is taken over, it's the caller's responsibility to close the stream.
+//
+// HTTPStream flushes the response header by default. With [Server.ManualHTTPStreamFlush],
+// flush the ResponseWriter before or after calling HTTPStream. Stream writes
+// fail until the final response header has been sent.
+// HTTPStream panics if any response body was written.
+// Calling Write on the ResponseWriter after HTTPStream returns [http.ErrHijacked].
 type HTTPStreamer interface {
 	HTTPStream() *Stream
 }
@@ -28,23 +35,27 @@ const maxSmallResponseSize = 4096
 type responseWriter struct {
 	str *Stream
 
-	conn     *rawConn
-	header   http.Header
-	trailers map[string]struct{}
-	status   int // status code passed to WriteHeader
+	conn                 *rawConn
+	header               http.Header
+	trailers             map[string]struct{}
+	buf                  []byte // the unwritten part of the HEADERS frame
+	pendingInformational bool
+	status               int // status code passed to WriteHeader
 
 	// for responses smaller than maxSmallResponseSize, we buffer calls to Write,
 	// and automatically add the Content-Length header
 	smallResponseBuf []byte
 
-	contentLen     int64 // if handler set valid Content-Length header
+	contentLen     int64 // if handler set valid Content-Length header, -1 otherwise
 	numWritten     int64 // bytes written
 	headerComplete bool  // set once WriteHeader is called with a status code >= 200
 	headerWritten  bool  // set once the response header has been serialized to the stream
 	isHead         bool
+	isConnect      bool
 	trailerWritten bool // set once the response trailers has been serialized to the stream
 
-	hijacked bool // set on HTTPStream is called
+	manualHTTPStreamFlush bool
+	hijacked              bool // set on HTTPStream is called
 
 	logger *slog.Logger
 }
@@ -63,13 +74,15 @@ var (
 	} = &responseWriter{}
 )
 
-func newResponseWriter(str *Stream, conn *rawConn, isHead bool, logger *slog.Logger) *responseWriter {
+func newResponseWriter(str *Stream, conn *rawConn, method string, logger *slog.Logger) *responseWriter {
 	return &responseWriter{
-		str:    str,
-		conn:   conn,
-		header: http.Header{},
-		isHead: isHead,
-		logger: logger,
+		str:        str,
+		conn:       conn,
+		header:     http.Header{},
+		contentLen: -1,
+		isHead:     method == http.MethodHead,
+		isConnect:  method == http.MethodConnect,
+		logger:     logger,
 	}
 }
 
@@ -90,7 +103,9 @@ func (w *responseWriter) WriteHeader(status int) {
 
 	// immediately write 1xx headers
 	if status < 200 {
-		w.writeHeader(status)
+		// A partially sent 1xx frame must be finished before sending another
+		// header. A persistent write error is returned by the next flush.
+		_ = w.writeHeader(status)
 		return
 	}
 
@@ -101,6 +116,11 @@ func (w *responseWriter) WriteHeader(status int) {
 	// Can be disabled by setting the Date header to nil.
 	if _, ok := w.header["Date"]; !ok {
 		w.header.Set("Date", time.Now().UTC().Format(http.TimeFormat))
+	}
+	if w.isConnect && status < 300 {
+		// Successful CONNECT starts a tunnel. Ignore a length set by the
+		// handler for both header encoding and subsequent DATA writes.
+		return
 	}
 	// Content-Length checking
 	// use ParseUint instead of ParseInt, as negative values are invalid
@@ -132,7 +152,10 @@ func (w *responseWriter) sniffContentType(p []byte) {
 }
 
 func (w *responseWriter) Write(p []byte) (int, error) {
-	bodyAllowed := bodyAllowedForStatus(w.status)
+	if w.hijacked {
+		return 0, http.ErrHijacked
+	}
+	bodyAllowed := bodyAllowedForStatus(w.status) || (w.isConnect && w.status >= 200 && w.status < 300)
 	if !w.headerComplete {
 		w.sniffContentType(p)
 		w.WriteHeader(http.StatusOK)
@@ -142,7 +165,7 @@ func (w *responseWriter) Write(p []byte) (int, error) {
 		return 0, http.ErrBodyNotAllowed
 	}
 
-	if w.contentLen != 0 && int64(len(p)) > w.contentLen-w.numWritten {
+	if w.contentLen != -1 && int64(len(p)) > w.contentLen-w.numWritten {
 		return 0, http.ErrContentLength
 	}
 
@@ -190,12 +213,45 @@ func (w *responseWriter) doWrite(p []byte) (int, error) {
 	return max(0, n-buffered), err
 }
 
+// writeHeader writes the HEADERS frame.
+// It's only encoded once: if writing fails partway (e.g. because the write deadline expired),
+// the next call writes the rest.
 func (w *responseWriter) writeHeader(status int) error {
+	if w.pendingInformational {
+		if err := w.flushHeader(); err != nil {
+			return err
+		}
+	}
+	if len(w.buf) == 0 {
+		var err error
+		if w.buf, err = w.encodeHeader(status); err != nil {
+			return err
+		}
+		w.pendingInformational = status < 200
+	}
+	return w.flushHeader()
+}
+
+func (w *responseWriter) flushHeader() error {
+	n, err := w.str.writeHeader(w.buf, !w.pendingInformational)
+	if n < len(w.buf) {
+		w.buf = w.buf[n:]
+		if err == nil {
+			err = io.ErrShortWrite
+		}
+		return err
+	}
+	w.buf = nil
+	w.pendingInformational = false
+	return nil
+}
+
+func (w *responseWriter) encodeHeader(status int) ([]byte, error) {
 	var headerFields []qlog.HeaderField // only used for qlog
 	var headers bytes.Buffer
 	enc := qpack.NewEncoder(&headers)
 	if err := enc.WriteField(qpack.HeaderField{Name: ":status", Value: strconv.Itoa(status)}); err != nil {
-		return err
+		return nil, err
 	}
 	if w.str.qlogger != nil {
 		headerFields = append(headerFields, qlog.HeaderField{Name: ":status", Value: strconv.Itoa(status)})
@@ -221,11 +277,18 @@ func (w *responseWriter) writeHeader(status int) error {
 		if strings.HasPrefix(k, http.TrailerPrefix) {
 			continue
 		}
-		for index := range v {
-			name := strings.ToLower(k)
-			value := v[index]
+		name := strings.ToLower(k)
+		// A 2xx response to CONNECT must not contain a Content-Length.
+		if name == "content-length" && w.isConnect && status >= 200 && status < 300 {
+			continue
+		}
+		for _, value := range v {
+			// drop fields that HTTP/3 does not allow
+			if !canSendField(name, value) {
+				continue
+			}
 			if err := enc.WriteField(qpack.HeaderField{Name: name, Value: value}); err != nil {
-				return err
+				return nil, err
 			}
 			if w.str.qlogger != nil {
 				headerFields = append(headerFields, qlog.HeaderField{Name: name, Value: value})
@@ -240,9 +303,7 @@ func (w *responseWriter) writeHeader(status int) error {
 	if w.str.qlogger != nil {
 		qlogCreatedHeadersFrame(w.str.qlogger, w.str.StreamID(), len(buf), headers.Len(), headerFields)
 	}
-
-	_, err := w.str.writeUnframed(buf)
-	return err
+	return buf, nil
 }
 
 func (w *responseWriter) FlushError() error {
@@ -253,8 +314,21 @@ func (w *responseWriter) FlushError() error {
 	return err
 }
 
+// Finish flushes the response after the handler returned.
+// If the response header wasn't sent yet, it adds the Content-Length, unless the status doesn't allow a body.
+func (w *responseWriter) Finish() error {
+	_, haveCL := w.header["Content-Length"]
+	// without a final status, FlushError sends a 200
+	bodyAllowed := !w.headerComplete || bodyAllowedForStatus(w.status)
+	if !haveCL && !w.headerWritten && bodyAllowed {
+		w.header.Set("Content-Length", strconv.FormatInt(w.numWritten, 10))
+	}
+	return w.FlushError()
+}
+
 func (w *responseWriter) flushTrailers() {
-	if w.trailerWritten {
+	// A 2xx response to CONNECT starts a tunnel that only carries DATA frames (section 4.4 of RFC 9114).
+	if w.trailerWritten || (w.isConnect && w.status >= 200 && w.status < 300) {
 		return
 	}
 	if err := w.writeTrailers(); err != nil {
@@ -301,10 +375,10 @@ func (w *responseWriter) writeTrailers() error {
 	if len(w.trailers) == 0 {
 		return nil
 	}
+
 	if err := w.str.checkWriteError(); err != nil {
 		return err
 	}
-
 	trailers := make(http.Header, len(w.trailers))
 	for trailer := range w.trailers {
 		if vals, ok := w.header[trailer]; ok {
@@ -320,8 +394,13 @@ func (w *responseWriter) writeTrailers() error {
 }
 
 func (w *responseWriter) HTTPStream() *Stream {
+	if w.numWritten > 0 {
+		panic("http3: HTTPStream called after writing the response body")
+	}
 	w.hijacked = true
-	w.Flush()
+	if !w.manualHTTPStreamFlush && !w.headerWritten {
+		w.Flush()
+	}
 	return w.str
 }
 

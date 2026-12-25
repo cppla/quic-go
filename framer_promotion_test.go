@@ -21,9 +21,9 @@ func TestFramerPromotedLostFINWithSingleWakeup(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newConnectionFlowController(0, 0, nil, nil, nil)
 			fc.UpdateSendWindow(protocol.ByteCount(len(tc.body)))
-			fr := newFramer(fc)
+			fr := newTestFramerWithFlowController(fc)
 			c := &Conn{framer: fr, sendingScheduled: make(chan struct{}, 1)}
-			s := newStream(t.Context(), 0, c, newStreamFlowController(0, fc, 0, 0, 32, nil, nil), false)
+			s := newStream(t.Context(), 0, c, newStreamFlowController(0, fc, 0, 0, 32, nil, nil))
 			if tc.body != "" {
 				n, err := s.Write([]byte(tc.body))
 				require.NoError(t, err)
@@ -32,7 +32,7 @@ func TestFramerPromotedLostFINWithSingleWakeup(t *testing.T) {
 			require.NoError(t, s.Close())
 			require.Len(t, c.sendingScheduled, 1)
 			<-c.sendingScheduled
-			_, original, _ := fr.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+			_, original, _ := fr.appendTestPacket(1200, monotime.Now(), protocol.Version1)
 			require.Len(t, original, 1)
 			require.True(t, original[0].Frame.Fin)
 			require.Zero(t, fc.SendWindowSize())
@@ -45,7 +45,7 @@ func TestFramerPromotedLostFINWithSingleWakeup(t *testing.T) {
 			s.SetPriority(2, true)
 			require.Len(t, c.sendingScheduled, 1)
 			<-c.sendingScheduled
-			_, retransmitted, _ := fr.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+			_, retransmitted, _ := fr.appendTestPacket(1200, monotime.Now(), protocol.Version1)
 			require.Len(t, retransmitted, 1)
 			frame := retransmitted[0].Frame
 			require.Equal(t, s.StreamID(), frame.StreamID)
@@ -74,22 +74,22 @@ func TestFramerPromotedRetransmissionBatch(t *testing.T) {
 			body := bytes.Repeat([]byte("AbCd"), 150)
 			fc := newConnectionFlowController(0, 0, nil, nil, nil)
 			fc.UpdateSendWindow(protocol.ByteCount(len(body) + 1))
-			fr := newFramer(fc)
+			fr := newTestFramerWithFlowController(fc)
 			c := &Conn{framer: fr}
-			a := newStream(t.Context(), 0, c, newStreamFlowController(0, fc, 0, 0, 1024, nil, nil), false)
-			b := newStream(t.Context(), 4, c, newStreamFlowController(4, fc, 0, 0, 1024, nil, nil), false)
+			a := newStream(t.Context(), 0, c, newStreamFlowController(0, fc, 0, 0, 1024, nil, nil))
+			b := newStream(t.Context(), 4, c, newStreamFlowController(4, fc, 0, 0, 1024, nil, nil))
 
 			// Lose A, B, A. All of A's repairs must precede B, even when
 			// only the start of the promoted stream fits in this packet.
 			require.NoError(t, a.TryWriteAll(body[:16]))
-			_, first, _ := fr.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+			_, first, _ := fr.appendTestPacket(1200, monotime.Now(), protocol.Version1)
 			require.Len(t, first, 1)
 			require.False(t, first[0].Frame.Fin)
 			require.NoError(t, b.TryWriteAll([]byte("B")))
 			require.NoError(t, b.Close())
 			require.NoError(t, a.TryWriteAll(body[16:]))
 			require.NoError(t, a.Close())
-			_, rest, _ := fr.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+			_, rest, _ := fr.appendTestPacket(1200, monotime.Now(), protocol.Version1)
 			require.Len(t, rest, 2)
 			require.Equal(t, b.StreamID(), rest[0].Frame.StreamID)
 			require.Equal(t, a.StreamID(), rest[1].Frame.StreamID)
@@ -98,7 +98,7 @@ func TestFramerPromotedRetransmissionBatch(t *testing.T) {
 				sf.Handler.OnLost(sf.Frame)
 			}
 			a.SetPriority(1, false)
-			_, frames, _ := fr.Append(nil, nil, tc.room, monotime.Now(), protocol.Version1)
+			_, frames, _ := fr.appendTestPacket(tc.room, monotime.Now(), protocol.Version1)
 			if tc.room < 1200 {
 				require.Len(t, frames, 2)
 				require.Len(t, fr.retransmissionStreams, 2)
@@ -106,7 +106,7 @@ func TestFramerPromotedRetransmissionBatch(t *testing.T) {
 				require.Equal(t, a.StreamID(), fr.retransmissionQueue[1].PeekFront())
 				require.Equal(t, 1, fr.retransmissionQueue[defaultUrgency].Len())
 				require.Equal(t, b.StreamID(), fr.retransmissionQueue[defaultUrgency].PeekFront())
-				_, tail, _ := fr.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+				_, tail, _ := fr.appendTestPacket(1200, monotime.Now(), protocol.Version1)
 				require.Len(t, tail, 2)
 				frames = append(frames, tail...)
 			} else {

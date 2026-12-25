@@ -9,16 +9,9 @@ import (
 	"github.com/apernet/quic-go/quicvarint"
 )
 
-// Transport parameters sent by the parroted client that aren't part of any RFC.
-const (
-	// versionInformationParameterID is RFC 9368 (QUIC Version Negotiation).
-	versionInformationParameterID transportParameterID = 0x11
-	// googleInitialRTTParameterID carries a cached RTT for a known server. Only
-	// sent when such a value exists, so we never send it.
-	googleInitialRTTParameterID transportParameterID = 0x3127
-	// googleConnectionOptionsParameterID carries four-character option tags.
-	googleConnectionOptionsParameterID transportParameterID = 0x3128
-)
+// This send-only extension carries four-character option tags. On receive,
+// it follows the normal handling for unrecognized transport parameters.
+const googleConnectionOptionsParameterID = 0x3128
 
 // chromeConnectionOptions is the sole option tag sent in
 // google_connection_options.
@@ -34,8 +27,8 @@ const chromeGREASEMaxValueLen = 15
 //
 //  1. Parameters are written in a random order on every connection, rather than
 //     a fixed order with the GREASE value pinned to the front.
-//  2. version_information and google_connection_options are sent, which quic-go
-//     does not send at all.
+//  2. version_information includes a reserved version and the client also
+//     sends google_connection_options.
 //  3. ack_delay_exponent, max_ack_delay, disable_active_migration and
 //     active_connection_id_limit are omitted, relying on the protocol defaults.
 //  4. The GREASE parameter uses a large reserved id rather than a short one.
@@ -66,13 +59,13 @@ func (p *TransportParameters) marshalChrome() []byte {
 	b = quicvarint.Append(b, uint64(p.InitialSourceConnectionID.Len()))
 	add(append(b, p.InitialSourceConnectionID.Bytes()...))
 
-	add(marshalChromeVersionInformation())
+	add(marshalChromeVersionInformation(p.VersionInformation.ChosenVersion))
 
 	if p.MaxDatagramFrameSize != protocol.InvalidByteCount {
 		add(p.marshalVarintParam(nil, maxDatagramFrameSizeParameterID, uint64(p.MaxDatagramFrameSize)))
 	}
 
-	b = quicvarint.Append(nil, uint64(googleConnectionOptionsParameterID))
+	b = quicvarint.Append(nil, googleConnectionOptionsParameterID)
 	b = quicvarint.Append(b, uint64(len(chromeConnectionOptions)))
 	add(append(b, chromeConnectionOptions...))
 
@@ -87,17 +80,17 @@ func (p *TransportParameters) marshalChrome() []byte {
 	return out
 }
 
-// marshalChromeVersionInformation encodes the version_information transport
-// parameter (RFC 9368): chosen version 1, then an available-version list holding
-// version 1 with one GREASE version inserted at a uniformly random index. A
-// fixed order is both a statistical tell and, in one direction, a
-// per-connection one.
-func marshalChromeVersionInformation() []byte {
+// Only advertise the active version as compatible, just like the standard
+// client. The chosen version must also match after version negotiation.
+func marshalChromeVersionInformation(chosen protocol.Version) []byte {
+	if chosen == 0 {
+		chosen = protocol.Version1
+	}
 	b := quicvarint.Append(nil, uint64(versionInformationParameterID))
 	b = quicvarint.Append(b, 12) // 3 versions, 4 bytes each
-	b = binary.BigEndian.AppendUint32(b, uint32(protocol.Version1))
+	b = binary.BigEndian.AppendUint32(b, uint32(chosen))
 
-	available := [2]uint32{uint32(protocol.Version1), greaseQUICVersion()}
+	available := [2]uint32{uint32(chosen), greaseQUICVersion()}
 	if randUint64n(2) == 1 {
 		available[0], available[1] = available[1], available[0]
 	}

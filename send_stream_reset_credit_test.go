@@ -23,8 +23,10 @@ func TestStreamResetStreamAtWaitsForCredit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newTestStreamFlowControllerWithSendWindow(id, tc.stream)
 			fc.connection.sendWindow = tc.conn
-			fr := newFramer(fc.connection)
-			s := newStream(context.Background(), id, &Conn{framer: fr}, fc, true)
+			fr := newTestFramerWithFlowController(fc.connection)
+			c := &Conn{framer: fr}
+			c.peerParams.Store(&wire.TransportParameters{EnableResetStreamAt: true})
+			s := newStream(context.Background(), id, c, fc)
 			_, err := s.Write([]byte("abcdefgh"))
 			require.NoError(t, err)
 			s.SetReliableBoundary()
@@ -34,7 +36,7 @@ func TestStreamResetStreamAtWaitsForCredit(t *testing.T) {
 			s.CancelRead(23) // The other half can still send its control frame.
 
 			now := monotime.Now()
-			controls, data, _ := fr.Append(nil, nil, 1200, now, protocol.Version1)
+			controls, data, _ := fr.appendTestPacket(1200, now, protocol.Version1)
 			require.Len(t, controls, 2)
 			require.Equal(t, &wire.StopSendingFrame{StreamID: id, ErrorCode: 23}, controls[0].Frame)
 			if tc.stream == 4 {
@@ -46,16 +48,16 @@ func TestStreamResetStreamAtWaitsForCredit(t *testing.T) {
 			require.Len(t, data, 1)
 			require.Equal(t, "abcd", string(data[0].Frame.Data))
 			data[0].Handler.OnAcked(data[0].Frame)
-			_, _, n := fr.Append(nil, nil, 1200, now, protocol.Version1)
+			_, _, n := fr.appendTestPacket(1200, now, protocol.Version1)
 			require.Zero(t, n)
 			require.EqualValues(t, 4, fc.bytesSent)
 
 			if tc.stream == 4 {
 				s.updateSendWindow(8)
 			} else {
-				fc.connection.UpdateSendWindow(8)
+				fr.UpdateSendWindow(8)
 			}
-			controls, data, _ = fr.Append(nil, nil, 1200, now, protocol.Version1)
+			controls, data, _ = fr.appendTestPacket(1200, now, protocol.Version1)
 			require.NotEmpty(t, controls)
 			require.Equal(t, &wire.ResetStreamFrame{StreamID: id, ErrorCode: 17, FinalSize: 8, ReliableSize: 8}, controls[0].Frame)
 			require.Len(t, data, 1)
@@ -86,7 +88,9 @@ func TestStreamStopSendingUsesChargedFinalSize(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			fc := newTestStreamFlowControllerWithSendWindow(id, tc.window)
 			fc.connection.sendWindow = 12
-			s := newStream(context.Background(), id, &Conn{framer: newFramer(fc.connection)}, fc, true)
+			c := &Conn{framer: newTestFramerWithFlowController(fc.connection)}
+			c.peerParams.Store(&wire.TransportParameters{EnableResetStreamAt: true})
+			s := newStream(context.Background(), id, c, fc)
 			_, err := s.Write([]byte("abcdefgh"))
 			require.NoError(t, err)
 			s.SetReliableBoundary()

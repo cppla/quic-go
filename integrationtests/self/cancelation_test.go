@@ -40,7 +40,7 @@ func TestStreamReadCancellation(t *testing.T) {
 	})
 
 	// This test is especially valuable when run with race detector,
-	// see https://github.com/apernet/quic-go/issues/3239.
+	// see https://github.com/quic-go/quic-go/issues/3239.
 	t.Run("concurrent", func(t *testing.T) {
 		testStreamCancellation(t, func(str *quic.ReceiveStream) error {
 			errChan := make(chan error, 1)
@@ -98,7 +98,7 @@ func TestStreamWriteCancellation(t *testing.T) {
 	})
 
 	// This test is especially valuable when run with race detector,
-	// see https://github.com/apernet/quic-go/issues/3239.
+	// see https://github.com/quic-go/quic-go/issues/3239.
 	t.Run("concurrent", func(t *testing.T) {
 		testStreamCancellation(t, nil, func(str *quic.SendStream) error {
 			errChan := make(chan error, 1)
@@ -272,9 +272,11 @@ func testStreamCancellation(
 		}(str)
 	}
 
-	timeout := time.After(time.Second)
+	// The collection deadline covers all streams together. Scale it like
+	// setup when the integration suite runs on a slower builder.
+	timeout := time.After(scaleDuration(time.Second))
 	var clientErrs, serverErrs int
-	for range numStreams {
+	for i := range numStreams {
 		select {
 		case err := <-serverErrChan:
 			if err != nil {
@@ -292,7 +294,7 @@ func testStreamCancellation(
 				serverErrs++
 			}
 		case <-timeout:
-			t.Fatalf("timeout")
+			t.Fatalf("timeout waiting for server stream result %d of %d", i+1, numStreams)
 		}
 		select {
 		case err := <-clientErrChan:
@@ -311,7 +313,7 @@ func testStreamCancellation(
 				clientErrs++
 			}
 		case <-timeout:
-			t.Fatalf("timeout")
+			t.Fatalf("timeout waiting for client stream result %d of %d", i+1, numStreams)
 		}
 	}
 	assert.Equal(t, numCancellations, clientErrs, "client canceled streams")

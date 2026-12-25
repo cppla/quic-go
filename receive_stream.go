@@ -150,6 +150,15 @@ func (s *ReceiveStream) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// ReleaseStreamCredit allows the peer to open a new stream in place of this one.
+// It only has an effect if [Config.RequireStreamCreditRelease] is set.
+// The peer is granted the new stream credit once the stream has completed
+// and ReleaseStreamCredit has been called, in any order.
+// Calling it multiple times is a no-op.
+func (s *ReceiveStream) ReleaseStreamCredit() {
+	s.sender.onStreamCreditReleased(s.streamID)
+}
+
 func (s *ReceiveStream) isNewlyCompleted() bool {
 	if s.completed {
 		return false
@@ -196,12 +205,12 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 
 		for {
 			// Stop waiting on errors
-			if s.closeForShutdownErr != nil {
-				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
-			}
 			if s.cancelledLocally || s.isRemoteCancellationEffective() {
 				s.errorRead = true
 				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
+			}
+			if s.closeForShutdownErr != nil {
+				return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.closeForShutdownErr
 			}
 
 			deadline := s.deadline
@@ -257,8 +266,13 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 		s.readPos += protocol.ByteCount(m)
 		bytesRead += m
 
-		if s.isRemoteCancellationEffective() && s.flowController.Abandon() {
-			hasConnWindowUpdate = true
+		if s.isRemoteCancellationEffective() {
+			if s.flowController.Abandon() {
+				hasConnWindowUpdate = true
+			}
+			s.discardReadBuffers()
+			s.errorRead = true
+			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
 		}
 
 		if s.readPosInFrame >= len(s.currentFrame) && s.currentFrameIsLast {
@@ -266,10 +280,6 @@ func (s *ReceiveStream) readImpl(p []byte) (hasStreamWindowUpdate bool, hasConnW
 			s.errorRead = true
 			return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, io.EOF
 		}
-	}
-	if s.isRemoteCancellationEffective() {
-		s.errorRead = true
-		return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, s.cancelErr
 	}
 	return hasStreamWindowUpdate, hasConnWindowUpdate, bytesRead, nil
 }
@@ -400,6 +410,16 @@ func (s *ReceiveStream) releaseCurrentFrame() {
 	s.readPosInFrame = 0
 }
 
+// The send half can outlive a reset. Discard the receive buffers as soon as
+// no more bytes can be delivered, even if the application never reads again.
+func (s *ReceiveStream) discardReadBuffers() {
+	s.releaseCurrentFrame()
+	s.frameQueue.discard()
+	if !s.errorRead {
+		s.currentFrameIsLast = false // discarding a partial final frame isn't EOF
+	}
+}
+
 func (s *ReceiveStream) dequeueNextFrame() {
 	s.releaseCurrentFrame()
 	if s.cancelledLocally {
@@ -441,14 +461,10 @@ func (s *ReceiveStream) cancelReadImpl(errorCode qerr.StreamErrorCode) (queuedNe
 		return false
 	}
 	s.cancelledLocally = true
-	// The send half may remain active long after we stop reading. Release
-	// buffers now, independently of when the final offset becomes known.
-	s.releaseCurrentFrame()
-	s.frameQueue.discard()
+	s.discardReadBuffers()
 	if s.errorRead {
 		return false
 	}
-	s.currentFrameIsLast = false // discarding a partial last frame isn't EOF
 	if s.cancelledRemotely {
 		// A reader may still be waiting for the reliable prefix after RESET_STREAM_AT.
 		s.signalRead()
@@ -488,7 +504,7 @@ func (s *ReceiveStream) handleStreamFrameImpl(frame *wire.StreamFrame, now monot
 	if frame.Fin {
 		s.finalOffset = maxOffset
 	}
-	if s.cancelledLocally {
+	if s.cancelledLocally || s.isRemoteCancellationEffective() {
 		frame.PutBack()
 		return nil
 	}
@@ -534,6 +550,7 @@ func (s *ReceiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame,
 	}
 	// A local cancellation discards the reliable prefix too.
 	if s.cancelledLocally || s.readPos >= s.reliableSize {
+		s.discardReadBuffers()
 		// calling Abandon multiple times is a no-op
 		s.flowController.Abandon()
 	}
@@ -541,12 +558,12 @@ func (s *ReceiveStream) handleResetStreamFrameImpl(frame *wire.ResetStreamFrame,
 	if s.cancelledRemotely {
 		return nil
 	}
+	s.cancelledRemotely = true
 
 	// don't save the error if the RESET_STREAM frames was received after CancelRead was called
 	if s.cancelledLocally {
 		return nil
 	}
-	s.cancelledRemotely = true
 	s.cancelErr = &StreamError{StreamID: s.streamID, ErrorCode: frame.ErrorCode, Remote: true}
 	s.signalRead()
 	return nil
@@ -565,8 +582,13 @@ func (s *ReceiveStream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, 
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	// A pending MAX_STREAM_DATA may have become obsolete before packetization.
-	if s.queuedMaxStreamData && (s.cancelledLocally || s.finalOffset != protocol.MaxByteCount) {
+	// Don't send STOP_SENDING once the peer reset the stream and doesn't have to deliver any more data.
+	// A FIN, or a RESET_STREAM_AT with unread reliable data, is not enough.
+	if s.isRemoteCancellationEffective() {
+		s.queuedStopSending = false
+	}
+	// The peer doesn't need more flow control credit once it sent the final size, or after CancelRead.
+	if s.finalOffset != protocol.MaxByteCount || s.cancelledLocally {
 		s.queuedMaxStreamData = false
 	}
 	if !s.queuedStopSending && !s.queuedMaxStreamData {
@@ -575,16 +597,19 @@ func (s *ReceiveStream) getControlFrame(now monotime.Time) (_ ackhandler.Frame, 
 	if s.queuedStopSending {
 		s.queuedStopSending = false
 		return ackhandler.Frame{
-			Frame: &wire.StopSendingFrame{StreamID: s.streamID, ErrorCode: s.cancelErr.ErrorCode},
+			Frame:   &wire.StopSendingFrame{StreamID: s.streamID, ErrorCode: s.cancelErr.ErrorCode},
+			Handler: (*receiveStreamStopSendingHandler)(s),
 		}, true, s.queuedMaxStreamData
 	}
 
 	s.queuedMaxStreamData = false
+	offset := s.flowController.GetWindowUpdate(now)
+	if offset == 0 { // retransmission of a lost MAX_STREAM_DATA frame
+		offset = s.flowController.ReceiveWindow()
+	}
 	return ackhandler.Frame{
-		Frame: &wire.MaxStreamDataFrame{
-			StreamID:          s.streamID,
-			MaximumStreamData: s.flowController.GetWindowUpdate(now),
-		},
+		Frame:   &wire.MaxStreamDataFrame{StreamID: s.streamID, MaximumStreamData: offset},
+		Handler: (*receiveStreamMaxStreamDataHandler)(s),
 	}, true, false
 }
 
@@ -616,4 +641,35 @@ func (s *ReceiveStream) signalRead() {
 	case s.readChan <- struct{}{}:
 	default:
 	}
+}
+
+type receiveStreamStopSendingHandler ReceiveStream
+
+var _ ackhandler.FrameHandler = &receiveStreamStopSendingHandler{}
+
+func (s *receiveStreamStopSendingHandler) OnAcked(wire.Frame) {}
+
+func (s *receiveStreamStopSendingHandler) OnLost(wire.Frame) {
+	s.mutex.Lock()
+	s.queuedStopSending = true
+	s.mutex.Unlock()
+	s.sender.onHasStreamControlFrame(s.streamID, (*ReceiveStream)(s))
+}
+
+type receiveStreamMaxStreamDataHandler ReceiveStream
+
+var _ ackhandler.FrameHandler = &receiveStreamMaxStreamDataHandler{}
+
+func (s *receiveStreamMaxStreamDataHandler) OnAcked(wire.Frame) {}
+
+// OnLost queues the frame again, unless it was superseded by a newer limit.
+func (s *receiveStreamMaxStreamDataHandler) OnLost(f wire.Frame) {
+	s.mutex.Lock()
+	if f.(*wire.MaxStreamDataFrame).MaximumStreamData != s.flowController.ReceiveWindow() {
+		s.mutex.Unlock()
+		return
+	}
+	s.queuedMaxStreamData = true
+	s.mutex.Unlock()
+	s.sender.onHasStreamControlFrame(s.streamID, (*ReceiveStream)(s))
 }

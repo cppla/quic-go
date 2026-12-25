@@ -185,16 +185,16 @@ const chaosTestAvailable = 1220
 func TestChromeCryptoSplitSinglePacket(t *testing.T) {
 	zero := func(int) int { return 0 }
 	// Data that fits in one packet is not split at all.
-	first, last := chromeCryptoSplit(200, 0, chaosTestAvailable, zero)
+	first, last := chromeCryptoSplit(200, chaosTestAvailable, zero)
 	require.Zero(t, first)
 	require.Zero(t, last)
 
-	first, last = chromeCryptoSplit(0, 0, chaosTestAvailable, zero)
+	first, last = chromeCryptoSplit(0, chaosTestAvailable, zero)
 	require.Zero(t, first)
 	require.Zero(t, last)
 
 	// A packet with no room for two frames can't carry head and tail.
-	first, last = chromeCryptoSplit(1000, 0, 4, zero)
+	first, last = chromeCryptoSplit(1000, 4, zero)
 	require.Zero(t, first)
 	require.Zero(t, last)
 }
@@ -202,7 +202,7 @@ func TestChromeCryptoSplitSinglePacket(t *testing.T) {
 func TestChromeCryptoSplitCarriesHeadAndTail(t *testing.T) {
 	for _, pending := range []protocol.ByteCount{1650, 1700, 1750, 1800, 1850, 2500} {
 		for r := range chaosFirstFrameLenRandom {
-			first, last := chromeCryptoSplit(pending, 0, chaosTestAvailable, func(int) int { return r })
+			first, last := chromeCryptoSplit(pending, chaosTestAvailable, func(int) int { return r })
 			require.Positive(t, first, "pending=%d r=%d", pending, r)
 			require.Positive(t, last, "pending=%d r=%d", pending, r)
 
@@ -227,7 +227,7 @@ func TestChromeCryptoSplitCoversAllData(t *testing.T) {
 	// Head, tail and the deferred middle must tile the ClientHello exactly:
 	// a gap stalls the handshake, an overlap is a protocol violation.
 	for _, pending := range []protocol.ByteCount{1650, 1750, 1850, 2500, 3600} {
-		first, last := chromeCryptoSplit(pending, 0, chaosTestAvailable, func(n int) int { return n / 2 })
+		first, last := chromeCryptoSplit(pending, chaosTestAvailable, func(n int) int { return n / 2 })
 		require.Positive(t, first, "pending=%d", pending)
 		require.Positive(t, last, "pending=%d", pending)
 
@@ -259,9 +259,9 @@ func TestChromeCryptoSplitFirstInitialCarriesHeadAndTail(t *testing.T) {
 	for i := range hello {
 		hello[i] = byte(i)
 	}
-	tp.initialStream.Write(hello)
+	tp.cryptoStreamManager.initialStream.Write(hello)
 
-	tp.pnManager.EXPECT().PeekPacketNumber(protocol.EncryptionInitial).
+	tp.pnManager.EXPECT().PeekPacketNumber(protocol.PacketNumberSpaceInitial).
 		Return(protocol.PacketNumber(1), protocol.PacketNumberLen1)
 	tp.ackFramer.EXPECT().GetAckFrame(protocol.EncryptionInitial, now, gomock.Any())
 	// Withholding the Initial ACK is conditional on Handshake keys existing,
@@ -289,4 +289,25 @@ func TestChromeCryptoSplitFirstInitialCarriesHeadAndTail(t *testing.T) {
 	// packet, so this one cannot be parsed on its own.
 	require.Equal(t, protocol.ByteCount(helloLen), tail.Offset+protocol.ByteCount(len(tail.Data)))
 	require.Greater(t, tail.Offset, head.Offset+protocol.ByteCount(len(head.Data)))
+
+	// Losing this Initial must queue both fragments on the Initial stream,
+	// ahead of the unsent middle, with their original offsets intact.
+	for _, f := range pl.frames {
+		if _, ok := f.Frame.(*wire.CryptoFrame); ok {
+			f.Handler.OnLost(f.Frame)
+		}
+	}
+	stream := tp.cryptoStreamManager.initialStream
+	for _, want := range crypto {
+		f, ok := stream.PopCryptoFrame(maxPacketSize, protocol.Version1)
+		require.True(t, ok)
+		require.Equal(t, want, f.Frame)
+		f.Handler.OnAcked(f.Frame)
+	}
+	f, ok := stream.PopCryptoFrame(maxPacketSize, protocol.Version1)
+	require.True(t, ok)
+	mid := f.Frame.(*wire.CryptoFrame)
+	require.EqualValues(t, len(head.Data), mid.Offset)
+	require.Equal(t, hello[mid.Offset:tail.Offset], mid.Data)
+	require.False(t, stream.HasData())
 }

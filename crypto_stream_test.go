@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apernet/quic-go/internal/ackhandler"
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/qerr"
 	"github.com/apernet/quic-go/internal/wire"
@@ -34,15 +35,18 @@ func TestCryptoStreamDataAssembly(t *testing.T) {
 	require.Equal(t, []byte("foobar"), data)
 }
 
-func TestCryptoStreamMaxOffset(t *testing.T) {
+func TestCryptoStreamBufferLimit(t *testing.T) {
 	str := newCryptoStream()
+	// data that was already read doesn't count towards the limit
+	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{Data: []byte("foobar")}))
+	require.Equal(t, []byte("foobar"), str.GetCryptoData())
 	require.NoError(t, str.HandleCryptoFrame(&wire.CryptoFrame{
-		Offset: protocol.MaxCryptoStreamOffset - 5,
+		Offset: 6 + protocol.MaxCryptoStreamBufferSize - 5,
 		Data:   []byte("foo"),
 	}))
 	require.ErrorIs(t,
 		str.HandleCryptoFrame(&wire.CryptoFrame{
-			Offset: protocol.MaxCryptoStreamOffset - 2,
+			Offset: 6 + protocol.MaxCryptoStreamBufferSize - 2,
 			Data:   []byte("bar"),
 		}),
 		&qerr.TransportError{ErrorCode: qerr.CryptoBufferExceeded},
@@ -84,51 +88,17 @@ func expectedCryptoFrameLen(offset protocol.ByteCount) protocol.ByteCount {
 	return f.Length(protocol.Version1)
 }
 
-func TestCryptoStreamTailPreservesLaterFlightOffset(t *testing.T) {
-	for _, appendBeforeDrain := range []bool{false, true} {
-		t.Run(fmt.Sprintf("appendBeforeDrain=%v", appendBeforeDrain), func(t *testing.T) {
-			stream := newInitialCryptoStream(true, true)
-			// Ensure a later append could reuse the original backing array.
-			// Without capacity clipping, this overwrites the returned tail.
-			stream.writeBuf = make([]byte, 0, 64)
-			_, err := stream.Write([]byte("first-hello"))
-			require.NoError(t, err)
-			tail := stream.PopCryptoFrameTail(5)
-			require.Equal(t, protocol.ByteCount(6), tail.Offset)
-			require.Equal(t, []byte("hello"), tail.Data)
-			require.Nil(t, stream.PopCryptoFrameTail(1), "only one pending split is allowed")
-			if appendBeforeDrain {
-				_, err = stream.Write([]byte("second-hello"))
-				require.NoError(t, err)
-			}
-			first := stream.PopCryptoFrame(1000)
-			require.Equal(t, protocol.ByteCount(0), first.Offset)
-			require.Equal(t, []byte("first-"), first.Data)
-			require.Equal(t, protocol.ByteCount(11), stream.WriteOffset())
-			if !appendBeforeDrain {
-				_, err = stream.Write([]byte("second-hello"))
-				require.NoError(t, err)
-			}
-			second := stream.PopCryptoFrame(1000)
-			require.Equal(t, protocol.ByteCount(11), second.Offset)
-			require.Equal(t, []byte("second-hello"), second.Data)
-			require.Equal(t, []byte("hello"), tail.Data, "later writes must not mutate an in-flight tail")
-			require.Equal(t, protocol.ByteCount(23), stream.WriteOffset())
-			require.False(t, stream.HasData())
-		})
+func popCryptoFrame(
+	str interface {
+		PopCryptoFrame(protocol.ByteCount, protocol.Version) (ackhandler.Frame, bool)
+	},
+	maxLen protocol.ByteCount,
+) *wire.CryptoFrame {
+	f, ok := str.PopCryptoFrame(maxLen, protocol.Version1)
+	if !ok {
+		return nil
 	}
-	t.Run("whole-buffer-tail", func(t *testing.T) {
-		stream := newInitialCryptoStream(true, true)
-		_, err := stream.Write([]byte("first"))
-		require.NoError(t, err)
-		tail := stream.PopCryptoFrameTail(5)
-		require.Equal(t, protocol.ByteCount(0), tail.Offset)
-		require.Equal(t, protocol.ByteCount(5), stream.WriteOffset())
-		_, err = stream.Write([]byte("second"))
-		require.NoError(t, err)
-		require.Equal(t, []byte("first"), tail.Data)
-		require.Equal(t, protocol.ByteCount(5), stream.PopCryptoFrame(1000).Offset)
-	})
+	return f.Frame.(*wire.CryptoFrame)
 }
 
 func TestCryptoStreamWrite(t *testing.T) {
@@ -145,17 +115,37 @@ func TestCryptoStreamWrite(t *testing.T) {
 	require.True(t, str.HasData())
 
 	for i := range expectedCryptoFrameLen(0) {
-		require.Nil(t, str.PopCryptoFrame(i))
+		require.Nil(t, popCryptoFrame(str, i))
 	}
 
-	f := str.PopCryptoFrame(expectedCryptoFrameLen(0) + 1)
+	f := popCryptoFrame(str, expectedCryptoFrameLen(0)+1)
 	require.Equal(t, &wire.CryptoFrame{Data: []byte("f")}, f)
 	require.True(t, str.HasData())
-	f = str.PopCryptoFrame(expectedCryptoFrameLen(1) + 3)
+	f = popCryptoFrame(str, expectedCryptoFrameLen(1)+3)
 	// the three write calls were coalesced into a single frame
 	require.Equal(t, &wire.CryptoFrame{Offset: 1, Data: []byte("oob")}, f)
-	f = str.PopCryptoFrame(protocol.MaxByteCount)
+	f = popCryptoFrame(str, protocol.MaxByteCount)
 	require.Equal(t, &wire.CryptoFrame{Offset: 4, Data: []byte("arbaz")}, f)
+	require.False(t, str.HasData())
+}
+
+func TestCryptoStreamRetransmissions(t *testing.T) {
+	str := newCryptoStream()
+	_, err := str.Write([]byte("foobar"))
+	require.NoError(t, err)
+	f, ok := str.PopCryptoFrame(protocol.MaxByteCount, protocol.Version1)
+	require.True(t, ok)
+	require.False(t, str.HasData())
+	f.Handler.OnLost(f.Frame)
+	require.True(t, str.HasData())
+	_, err = str.Write([]byte("baz"))
+	require.NoError(t, err)
+
+	// lost frames are sent before new data, and split if necessary
+	require.Nil(t, popCryptoFrame(str, 2))
+	require.Equal(t, &wire.CryptoFrame{Data: []byte("foo")}, popCryptoFrame(str, expectedCryptoFrameLen(0)+3))
+	require.Equal(t, &wire.CryptoFrame{Offset: 3, Data: []byte("bar")}, popCryptoFrame(str, protocol.MaxByteCount))
+	require.Equal(t, &wire.CryptoFrame{Offset: 6, Data: []byte("baz")}, popCryptoFrame(str, protocol.MaxByteCount))
 	require.False(t, str.HasData())
 }
 
@@ -164,12 +154,12 @@ func TestInitialCryptoStreamServer(t *testing.T) {
 	_, err := str.Write([]byte("foobar"))
 	require.NoError(t, err)
 
-	f := str.PopCryptoFrame(expectedCryptoFrameLen(0) + 3)
+	f := popCryptoFrame(str, expectedCryptoFrameLen(0)+3)
 	require.Equal(t, &wire.CryptoFrame{Offset: 0, Data: []byte("foo")}, f)
 	require.True(t, str.HasData())
 
 	// append another CRYPTO frame to the existing slice
-	f = str.PopCryptoFrame(expectedCryptoFrameLen(3) + 3)
+	f = popCryptoFrame(str, expectedCryptoFrameLen(3)+3)
 	require.Equal(t, &wire.CryptoFrame{Offset: 3, Data: []byte("bar")}, f)
 	require.False(t, str.HasData())
 }
@@ -214,26 +204,26 @@ func TestInitialCryptoStreamClientStatic(t *testing.T) {
 
 	segments := make(map[protocol.ByteCount][]byte)
 
-	f1 := str.PopCryptoFrame(protocol.MaxByteCount)
+	f1 := popCryptoFrame(str, protocol.MaxByteCount)
 	require.NotNil(t, f1)
 	segments[f1.Offset] = f1.Data
 	require.True(t, str.HasData())
 
-	f2 := str.PopCryptoFrame(protocol.MaxByteCount)
+	f2 := popCryptoFrame(str, protocol.MaxByteCount)
 	require.NotNil(t, f2)
 	require.NotContains(t, segments, f2.Offset)
 	segments[f2.Offset] = f2.Data
 	require.True(t, str.HasData())
 	require.NotEqual(t, f2.Offset, protocol.ByteCount(len(f1.Data)))
 
-	f3 := str.PopCryptoFrame(protocol.MaxByteCount)
+	f3 := popCryptoFrame(str, protocol.MaxByteCount)
 	require.NotNil(t, f2)
 	require.NotContains(t, segments, f3.Offset)
 	segments[f3.Offset] = f3.Data
 	require.True(t, str.HasData())
 	require.NotEqual(t, f3.Offset, protocol.ByteCount(len(f2.Data)))
 
-	f4 := str.PopCryptoFrame(protocol.MaxByteCount)
+	f4 := popCryptoFrame(str, protocol.MaxByteCount)
 	require.NotNil(t, f4)
 	require.NotContains(t, segments, f4.Offset)
 	segments[f4.Offset] = f4.Data
@@ -310,7 +300,7 @@ func testInitialCryptoStreamClientRandomizedSizes(t *testing.T, clientHello []by
 		} else {
 			maxSize = protocol.ByteCount(mrand.IntN(32) + 1)
 		}
-		f := str.PopCryptoFrame(maxSize)
+		f := popCryptoFrame(str, maxSize)
 		if f == nil {
 			continue
 		}
@@ -332,4 +322,51 @@ func testInitialCryptoStreamClientRandomizedSizes(t *testing.T, clientHello []by
 	if expectedServerName != "" {
 		require.Contains(t, string(reassembled), expectedServerName)
 	}
+}
+
+func TestCryptoStreamTailPreservesLaterFlightOffset(t *testing.T) {
+	for _, appendBeforeDrain := range []bool{false, true} {
+		t.Run(fmt.Sprintf("appendBeforeDrain=%v", appendBeforeDrain), func(t *testing.T) {
+			stream := newInitialCryptoStream(true, true)
+			// Ensure a later append could reuse the original backing array.
+			// Without capacity clipping, this overwrites the returned tail.
+			stream.writeBuf = make([]byte, 0, 64)
+			_, err := stream.Write([]byte("first-hello"))
+			require.NoError(t, err)
+			tail := stream.PopCryptoFrameTail(5)
+			require.Equal(t, protocol.ByteCount(6), tail.Offset)
+			require.Equal(t, []byte("hello"), tail.Data)
+			require.Nil(t, stream.PopCryptoFrameTail(1), "only one pending split is allowed")
+			if appendBeforeDrain {
+				_, err = stream.Write([]byte("second-hello"))
+				require.NoError(t, err)
+			}
+			first := stream.popNewFrame(1000)
+			require.Equal(t, protocol.ByteCount(0), first.Offset)
+			require.Equal(t, []byte("first-"), first.Data)
+			require.Equal(t, protocol.ByteCount(11), stream.WriteOffset())
+			if !appendBeforeDrain {
+				_, err = stream.Write([]byte("second-hello"))
+				require.NoError(t, err)
+			}
+			second := stream.popNewFrame(1000)
+			require.Equal(t, protocol.ByteCount(11), second.Offset)
+			require.Equal(t, []byte("second-hello"), second.Data)
+			require.Equal(t, []byte("hello"), tail.Data, "later writes must not mutate an in-flight tail")
+			require.Equal(t, protocol.ByteCount(23), stream.WriteOffset())
+			require.False(t, stream.HasData())
+		})
+	}
+	t.Run("whole-buffer-tail", func(t *testing.T) {
+		stream := newInitialCryptoStream(true, true)
+		_, err := stream.Write([]byte("first"))
+		require.NoError(t, err)
+		tail := stream.PopCryptoFrameTail(5)
+		require.Equal(t, protocol.ByteCount(0), tail.Offset)
+		require.Equal(t, protocol.ByteCount(5), stream.WriteOffset())
+		_, err = stream.Write([]byte("second"))
+		require.NoError(t, err)
+		require.Equal(t, []byte("first"), tail.Data)
+		require.Equal(t, protocol.ByteCount(5), stream.popNewFrame(1000).Offset)
+	})
 }

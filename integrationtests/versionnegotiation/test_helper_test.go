@@ -5,11 +5,17 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"flag"
+	"net"
 	"os"
+	"testing"
+	"time"
 
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/integrationtests/tools"
 	"github.com/apernet/quic-go/qlogwriter"
+	"github.com/apernet/quic-go/testutils/simnet"
+
+	"github.com/stretchr/testify/require"
 )
 
 var (
@@ -49,6 +55,21 @@ func init() {
 func getTLSConfig() *tls.Config       { return tlsConfig }
 func getTLSClientConfig() *tls.Config { return tlsClientConfig }
 
+func newSimnetLink(t *testing.T, rtt time.Duration) (client, server *simnet.SimConn, close func(t *testing.T)) {
+	t.Helper()
+
+	n := &simnet.Simnet{Router: &simnet.PerfectRouter{}}
+	settings := simnet.NodeBiDiLinkSettings{Latency: rtt / 2}
+	clientPacketConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001}, settings)
+	serverPacketConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.2"), Port: 9002}, settings)
+
+	return clientPacketConn, serverPacketConn, func(t *testing.T) {
+		require.NoError(t, clientPacketConn.Close())
+		require.NoError(t, serverPacketConn.Close())
+		require.NoError(t, n.Close())
+	}
+}
+
 type multiplexedRecorder struct {
 	Recorders []qlogwriter.Recorder
 }
@@ -73,8 +94,6 @@ type multiplexedTrace struct {
 }
 
 var _ qlogwriter.Trace = &multiplexedTrace{}
-
-func (t *multiplexedTrace) SupportsSchemas(schema string) bool { return true }
 
 func (t *multiplexedTrace) AddProducer() qlogwriter.Recorder {
 	recorders := make([]qlogwriter.Recorder, 0, len(t.Traces))

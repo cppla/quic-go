@@ -137,8 +137,6 @@ type qlogTrace struct {
 	recorder qlogwriter.Recorder
 }
 
-func (t *qlogTrace) SupportsSchemas(schema string) bool { return true }
-
 func (t *qlogTrace) AddProducer() qlogwriter.Recorder {
 	return t.recorder
 }
@@ -147,6 +145,7 @@ type connPairOpts struct {
 	clientRecorder        qlogwriter.Recorder
 	serverRecorder        qlogwriter.Recorder
 	serverBidiStreamLimit int64
+	serverManualCredit    bool
 	enableDatagrams       bool
 }
 
@@ -183,6 +182,7 @@ func newConnPair(t *testing.T, opts ...connPairOpt) (client, server *quic.Conn) 
 			InitialStreamReceiveWindow:     maxByteCount,
 			InitialConnectionReceiveWindow: maxByteCount,
 			MaxIncomingStreams:             o.serverBidiStreamLimit,
+			RequireStreamCreditRelease:     o.serverManualCredit,
 			EnableDatagrams:                o.enableDatagrams,
 			Tracer: func(ctx context.Context, isClient bool, connID quic.ConnectionID) qlogwriter.Trace {
 				return &qlogTrace{recorder: o.serverRecorder}

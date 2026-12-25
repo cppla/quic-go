@@ -5,20 +5,30 @@ import (
 	"sync/atomic"
 
 	"github.com/apernet/quic-go/internal/protocol"
+	"github.com/apernet/quic-go/internal/udp"
 	"github.com/apernet/quic-go/internal/utils"
 )
+
+// noGSOConn keeps DisableGSO local to this Transport, including after migration.
+type noGSOConn struct{ udp.Conn }
+
+func (c noGSOConn) Capabilities() udp.Capabilities {
+	caps := c.Conn.Capabilities()
+	caps.GSO = false
+	return caps
+}
 
 // A sendConn allows sending using a simple Write() on a non-connected packet conn.
 type sendConn interface {
 	Write(b []byte, gsoSize uint16, ecn protocol.ECN) error
-	WriteTo([]byte, net.Addr, packetInfo) error
+	WriteTo([]byte, net.Addr, udp.PacketInfo) error
 	Close() error
 	LocalAddr() net.Addr
 	RemoteAddr() net.Addr
 	SetRemoteAddr(addr net.Addr)
-	ChangeRemoteAddr(addr net.Addr, info packetInfo)
+	ChangeRemoteAddr(addr net.Addr, info udp.PacketInfo)
 
-	capabilities() connCapabilities
+	capabilities() udp.Capabilities
 }
 
 type remoteAddrInfo struct {
@@ -27,7 +37,7 @@ type remoteAddrInfo struct {
 }
 
 type sconn struct {
-	rawConn
+	udp.Conn
 
 	localAddr net.Addr
 
@@ -36,7 +46,7 @@ type sconn struct {
 	logger utils.Logger
 
 	// If GSO enabled, and we receive a GSO error for this remote address, GSO is disabled.
-	gotGSOError bool
+	gotGSOError atomic.Bool
 	// Used to catch the error sometimes returned by the first sendmsg call on Linux,
 	// see https://github.com/golang/go/issues/63322.
 	wroteFirstPacket bool
@@ -44,12 +54,12 @@ type sconn struct {
 
 var _ sendConn = &sconn{}
 
-func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logger) *sconn {
+func newSendConn(c udp.Conn, remote net.Addr, info udp.PacketInfo, logger utils.Logger) *sconn {
 	localAddr := c.LocalAddr()
-	if info.addr.IsValid() {
+	if info.Addr.IsValid() {
 		if udpAddr, ok := localAddr.(*net.UDPAddr); ok {
 			addrCopy := *udpAddr
-			addrCopy.IP = info.addr.AsSlice()
+			addrCopy.IP = info.Addr.AsSlice()
 			localAddr = &addrCopy
 		}
 	}
@@ -59,7 +69,7 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 	l := len(oob)
 	oob = append(oob, make([]byte, 64)...)[:l]
 	sc := &sconn{
-		rawConn:   c,
+		Conn:      c,
 		localAddr: localAddr,
 		logger:    logger,
 	}
@@ -73,9 +83,9 @@ func newSendConn(c rawConn, remote net.Addr, info packetInfo, logger utils.Logge
 func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 	ai := c.remoteAddrInfo.Load()
 	err := c.writePacket(p, ai.addr, ai.oob, gsoSize, ecn)
-	if err != nil && isGSOError(err) {
+	if err != nil && gsoSize > 0 && len(p) > int(gsoSize) && udp.IsGSOError(err) {
 		// disable GSO for future calls
-		c.gotGSOError = true
+		c.gotGSOError.Store(true)
 		if c.logger.Debug() {
 			c.logger.Debugf("GSO failed when sending to %s", ai.addr)
 		}
@@ -94,27 +104,27 @@ func (c *sconn) Write(p []byte, gsoSize uint16, ecn protocol.ECN) error {
 
 func (c *sconn) writePacket(p []byte, addr net.Addr, oob []byte, gsoSize uint16, ecn protocol.ECN) error {
 	_, err := c.WritePacket(p, addr, oob, gsoSize, ecn)
-	if err != nil && !c.wroteFirstPacket && isPermissionError(err) {
+	if err != nil && !c.wroteFirstPacket && udp.IsPermissionError(err) {
 		_, err = c.WritePacket(p, addr, oob, gsoSize, ecn)
 	}
 	c.wroteFirstPacket = true
 	return err
 }
 
-func (c *sconn) WriteTo(b []byte, addr net.Addr, info packetInfo) error {
+func (c *sconn) WriteTo(b []byte, addr net.Addr, info udp.PacketInfo) error {
 	_, err := c.WritePacket(b, addr, info.OOB(), 0, protocol.ECNUnsupported)
 	return err
 }
 
-func (c *sconn) capabilities() connCapabilities {
-	capabilities := c.rawConn.capabilities()
+func (c *sconn) capabilities() udp.Capabilities {
+	capabilities := c.Capabilities()
 	if capabilities.GSO {
-		capabilities.GSO = !c.gotGSOError
+		capabilities.GSO = !c.gotGSOError.Load()
 	}
 	return capabilities
 }
 
-func (c *sconn) ChangeRemoteAddr(addr net.Addr, info packetInfo) {
+func (c *sconn) ChangeRemoteAddr(addr net.Addr, info udp.PacketInfo) {
 	c.remoteAddrInfo.Store(&remoteAddrInfo{
 		addr: addr,
 		oob:  info.OOB(),

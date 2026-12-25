@@ -137,10 +137,6 @@ func (t *multiplexedTrace) AddProducer() qlogwriter.Recorder {
 	return &multiplexedRecorder{Recorders: recorders}
 }
 
-func (t *multiplexedTrace) SupportsSchemas(schema string) bool {
-	return true
-}
-
 func getQuicConfig(conf *quic.Config) *quic.Config {
 	if conf == nil {
 		conf = &quic.Config{}
@@ -201,6 +197,10 @@ func TestMain(m *testing.M) {
 		version = quic.Version1
 	case "2":
 		version = quic.Version2
+		// Set the default before starting any test goroutines. This also
+		// covers HTTP/3 dials that select the first supported version and
+		// callers that don't use getQuicConfig. Keep explicit v1 tests valid.
+		protocol.SupportedVersions = []protocol.Version{protocol.Version2, protocol.Version1}
 	default:
 		fmt.Printf("unknown QUIC version: %s\n", versionParam)
 		os.Exit(1)

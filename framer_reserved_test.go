@@ -14,7 +14,8 @@ import (
 func newFramerCreditStream(c *Conn, id protocol.StreamID, urgency int8, incremental bool) *Stream {
 	fc := newTestStreamFlowControllerWithSendWindow(id, 32)
 	fc.connection = c.framer.connFlowController
-	s := newStream(context.Background(), id, c, fc, true)
+	c.peerParams.Store(&wire.TransportParameters{EnableResetStreamAt: true})
+	s := newStream(context.Background(), id, c, fc)
 	s.SetPriority(urgency, incremental)
 	return s
 }
@@ -35,7 +36,7 @@ func TestFramerNonIncrementalBlockedHead(t *testing.T) {
 			const data = "abcdefgh"
 			const size = protocol.ByteCount(len(data))
 			fc := newConnectionFlowController(0, 0, nil, nil, nil)
-			fr := newFramer(fc)
+			fr := newTestFramerWithFlowController(fc)
 			c := &Conn{framer: fr}
 			head := newFramerCreditStream(c, 0, 3, false)
 			next := newFramerCreditStream(c, 4, tc.priority, false)
@@ -57,7 +58,7 @@ func TestFramerNonIncrementalBlockedHead(t *testing.T) {
 
 			// No fresh connection credit remains once control frames have been packed.
 			now := monotime.Now()
-			controls, frames, _ := fr.Append(nil, nil, 1200, now, protocol.Version1)
+			controls, frames, _ := fr.appendTestPacket(1200, now, protocol.Version1)
 			if tc.reset {
 				require.NotEmpty(t, controls)
 				require.Equal(t, &wire.ResetStreamFrame{StreamID: 4, ErrorCode: 17, FinalSize: size, ReliableSize: size}, controls[0].Frame)
@@ -78,13 +79,14 @@ func TestFramerNonIncrementalBlockedHead(t *testing.T) {
 			if tc.reset || tc.fin {
 				require.True(t, next.sendStr.completed)
 			}
-			_, _, n := fr.Append(nil, nil, 1200, now, protocol.Version1)
+			_, _, n := fr.appendTestPacket(1200, now, protocol.Version1)
 			require.Zero(t, n)
-			require.True(t, fr.HasData())
+			require.False(t, fr.HasData())
+			require.Contains(t, fr.connBlockedStreams, head.StreamID())
 
 			// MAX_DATA alone must be sufficient to retry the skipped heap head.
-			fc.UpdateSendWindow(fc.bytesSent + 1)
-			_, frames, _ = fr.Append(nil, nil, 1200, now, protocol.Version1)
+			fr.UpdateSendWindow(fc.bytesSent + 1)
+			_, frames, _ = fr.appendTestPacket(1200, now, protocol.Version1)
 			require.Len(t, frames, 1)
 			require.Equal(t, head.StreamID(), frames[0].Frame.StreamID)
 			require.Equal(t, "a", string(frames[0].Frame.Data))
@@ -98,7 +100,7 @@ func TestFramerNonIncrementalBlockedHead(t *testing.T) {
 func TestFramerMixedBlockedHeads(t *testing.T) {
 	fc := newConnectionFlowController(0, 0, nil, nil, nil)
 	fc.UpdateSendWindow(1)
-	fr := newFramer(fc)
+	fr := newTestFramerWithFlowController(fc)
 	c := &Conn{framer: fr}
 
 	// The incremental entry must not consume a second turn while the two
@@ -111,13 +113,13 @@ func TestFramerMixedBlockedHeads(t *testing.T) {
 	reserved := newFramerCreditStream(c, 12, 3, false)
 	require.NoError(t, reserved.TryWriteAll([]byte("b")))
 	now := monotime.Now()
-	_, frames, _ := fr.Append(nil, nil, 1200, now, protocol.Version1)
+	_, frames, _ := fr.appendTestPacket(1200, now, protocol.Version1)
 	require.Len(t, frames, 1)
 	require.Equal(t, reserved.StreamID(), frames[0].Frame.StreamID)
 	frames[0].Handler.OnAcked(frames[0].Frame)
 
-	fc.UpdateSendWindow(4)
-	_, frames, _ = fr.Append(nil, nil, 1200, now, protocol.Version1)
+	fr.UpdateSendWindow(4)
+	_, frames, _ = fr.appendTestPacket(1200, now, protocol.Version1)
 	var ids []protocol.StreamID
 	for _, f := range frames {
 		ids = append(ids, f.Frame.StreamID)

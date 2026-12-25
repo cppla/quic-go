@@ -3,10 +3,11 @@ package ackhandler
 import (
 	"errors"
 	"fmt"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	congestionExt "github.com/apernet/quic-go/congestion"
+
 	"github.com/apernet/quic-go/internal/congestion"
 	"github.com/apernet/quic-go/internal/monotime"
 	"github.com/apernet/quic-go/internal/protocol"
@@ -18,9 +19,9 @@ import (
 )
 
 const (
-	// Maximum reordering in time space before time based loss detection considers a packet lost.
-	// Specified as an RTT multiplier.
-	timeThreshold = 9.0 / 8
+	// Extra RTT allowance for time-threshold loss detection, in eighths of an RTT.
+	defaultTimeThresholdEighths = 1
+	maxTimeThresholdEighths     = 8
 	// Maximum reordering in packets before packet threshold loss detection considers a packet lost.
 	packetThreshold = 3
 	// Before validating the client's address, the server won't send more than 3x bytes than it received.
@@ -34,15 +35,8 @@ const (
 // Path probe packets are declared lost after this time.
 const pathProbePacketLossTimeout = time.Second
 
-// minDatagramRoomForSizing is the least room left in a datagram that is still
-// used to size the next packet number. The imitated client needs the room to
-// fit a header before it caps a packet to it; below that it keeps the full
-// datagram size. A header size is not a constant, so this approximates it.
-const minDatagramRoomForSizing protocol.ByteCount = 40
-
 type packetNumberSpace struct {
-	history sentPacketHistory
-	pns     packetNumberGenerator
+	numOutstanding int
 
 	lossTime                   monotime.Time
 	lastAckElicitingPacketTime monotime.Time
@@ -51,16 +45,8 @@ type packetNumberSpace struct {
 	largestSent  protocol.PacketNumber
 }
 
-func newPacketNumberSpace(initialPN protocol.PacketNumber, isAppData bool) *packetNumberSpace {
-	var pns packetNumberGenerator
-	if isAppData {
-		pns = newSkippingPacketNumberGenerator(initialPN, protocol.SkipPacketInitialPeriod, protocol.SkipPacketMaxPeriod)
-	} else {
-		pns = newSequentialPacketNumberGenerator(initialPN)
-	}
+func newPacketNumberSpace() *packetNumberSpace {
 	return &packetNumberSpace{
-		history:      *newSentPacketHistory(isAppData),
-		pns:          pns,
 		largestSent:  protocol.InvalidPacketNumber,
 		largestAcked: protocol.InvalidPacketNumber,
 	}
@@ -72,13 +58,45 @@ type alarmTimer struct {
 	EncryptionLevel protocol.EncryptionLevel
 }
 
+type handshakePacketNumbers struct {
+	Initial   []protocol.PacketNumber
+	Handshake []protocol.PacketNumber
+}
+
+func (p *handshakePacketNumbers) Highest() protocol.PacketNumber {
+	switch {
+	case len(p.Initial) == 0 && len(p.Handshake) == 0:
+		return protocol.InvalidPacketNumber
+	case len(p.Initial) == 0:
+		return p.Handshake[len(p.Handshake)-1]
+	case len(p.Handshake) == 0:
+		return p.Initial[len(p.Initial)-1]
+	default:
+		return max(p.Initial[len(p.Initial)-1], p.Handshake[len(p.Handshake)-1])
+	}
+}
+
 type sentPacketHandler struct {
+	// Packet numbers and their history are shared across encryption levels.
+	// ACK processing and loss detection still use the state for each space.
+	pns  *packetNumberGenerator
+	hist sentPacketHistory
+
+	handshakePNs *handshakePacketNumbers
+
 	initialPackets   *packetNumberSpace
 	handshakePackets *packetNumberSpace
 	appDataPackets   *packetNumberSpace
 	lostPackets      lostPacketTracker // only for application-data packet number space
 	// send time of the largest acknowledged packet, across all packet number spaces
 	largestAckedTime monotime.Time
+
+	// In the application-data packet number space, packet threshold loss detection is
+	// disabled when spurious losses are detected.
+	packetThresholdDisabled bool
+	timeThresholdEighths    uint8
+	// Only packets sent after a time-threshold increase can trigger another one.
+	minPNToRelaxReordering protocol.PacketNumber
 
 	// Do we know that the peer completed address validation yet?
 	// Always true for the server.
@@ -93,16 +111,17 @@ type sentPacketHandler struct {
 
 	ignorePacketsBelow func(protocol.PacketNumber)
 
-	ackedPackets     []packetWithPacketNumber // to avoid allocations in detectAndRemoveAckedPackets
-	ackedPacketsInfo []congestionExt.AckedPacketInfo
-	lostPacketsInfo  []congestionExt.LostPacketInfo
+	ackedPackets []packetWithPacketNumber // to avoid allocations in detectAndRemoveAckedPackets
 
 	bytesInFlight protocol.ByteCount
 
-	congestion      congestion.SendAlgorithmWithDebugInfos
-	congestionMutex sync.RWMutex
-	rttStats        *utils.RTTStats
-	connStats       *utils.ConnectionStats
+	congestion          congestion.SendAlgorithm
+	custom              atomic.Pointer[ccAdapter]
+	shortPacketNumbers  bool
+	maxDatagramSize     protocol.ByteCount
+	lastDatagramPadding protocol.ByteCount
+	rttStats            *utils.RTTStats
+	connStats           *utils.ConnectionStats
 
 	// The number of times a PTO has been sent without receiving an ack.
 	ptoCount uint32
@@ -116,17 +135,9 @@ type sentPacketHandler struct {
 
 	enableECN  bool
 	ecnTracker ecnHandler
+	prague     bool
 
 	perspective protocol.Perspective
-
-	// shortPacketNumbers allows single-byte packet numbers, as Chrome uses.
-	shortPacketNumbers bool
-	// maxDatagramSize converts the congestion window into a packet count, which
-	// is what the packet number length depends on when shortPacketNumbers is set.
-	maxDatagramSize protocol.ByteCount
-	// lastDatagramPadding is the room left in the datagram that was packed last,
-	// which is what the imitated client measures the window against instead.
-	lastDatagramPadding protocol.ByteCount
 
 	qlogger     qlogwriter.Recorder
 	lastMetrics qlog.MetricsUpdated
@@ -144,72 +155,124 @@ func NewSentPacketHandler(
 	connStats *utils.ConnectionStats,
 	clientAddressValidated bool,
 	enableECN bool,
+	cc congestion.Algorithm,
 	ignorePacketsBelow func(protocol.PacketNumber),
 	pers protocol.Perspective,
 	shortPacketNumbers bool,
 	qlogger qlogwriter.Recorder,
 	logger utils.Logger,
 ) SentPacketHandler {
-	congestion := congestion.NewCubicSender(
-		congestion.DefaultClock{},
-		rttStats,
-		initialMaxDatagramSize,
-		true, // use Reno
-		qlogger,
-	)
+	// Prague requires ECN.
+	prague := cc == congestion.AlgorithmPrague && enableECN
+	congestion := congestion.NewRenoSender(rttStats, initialMaxDatagramSize, prague, qlogger)
 
 	h := &sentPacketHandler{
 		shortPacketNumbers:             shortPacketNumbers,
 		maxDatagramSize:                initialMaxDatagramSize,
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,
 		peerAddressValidated:           pers == protocol.PerspectiveClient || clientAddressValidated,
-		initialPackets:                 newPacketNumberSpace(initialPN, false),
-		handshakePackets:               newPacketNumberSpace(0, false),
-		appDataPackets:                 newPacketNumberSpace(0, true),
-		lostPackets:                    *newLostPacketTracker(64),
-		rttStats:                       rttStats,
-		connStats:                      connStats,
-		congestion:                     congestion,
-		ignorePacketsBelow:             ignorePacketsBelow,
-		perspective:                    pers,
-		qlogger:                        qlogger,
-		logger:                         logger,
+		pns:                            newPacketNumberGenerator(initialPN, skipPacketInitialPeriod, skipPacketMaxPeriod),
+		hist:                           *newSentPacketHistory(),
+		timeThresholdEighths:           defaultTimeThresholdEighths,
+		minPNToRelaxReordering:         protocol.InvalidPacketNumber,
+		handshakePNs: &handshakePacketNumbers{
+			Initial:   make([]protocol.PacketNumber, 0, 4),
+			Handshake: make([]protocol.PacketNumber, 0, 8),
+		},
+		initialPackets:     newPacketNumberSpace(),
+		handshakePackets:   newPacketNumberSpace(),
+		appDataPackets:     newPacketNumberSpace(),
+		lostPackets:        *newLostPacketTracker(),
+		rttStats:           rttStats,
+		connStats:          connStats,
+		congestion:         congestion,
+		ignorePacketsBelow: ignorePacketsBelow,
+		prague:             prague,
+		perspective:        pers,
+		qlogger:            qlogger,
+		logger:             logger,
 	}
 	if enableECN {
 		h.enableECN = true
-		h.ecnTracker = newECNTracker(logger, qlogger)
+		// Prague sets ECT(1) on all packets (draft-briscoe-iccrg-prague-congestion-control-04, Section 2.2).
+		ect := protocol.ECT0
+		if prague {
+			ect = protocol.ECT1
+		}
+		h.ecnTracker = newECNTracker(ect, logger, qlogger)
 	}
+	h.connStats.CongestionWindow.Store(uint64(h.congestionWindow()))
+	h.qlogRecoveryParametersSet(true)
 	return h
 }
 
+func (h *sentPacketHandler) qlogRecoveryParametersSet(initial bool) {
+	if h.qlogger == nil {
+		return
+	}
+	ev := qlog.RecoveryParametersSet{
+		ReorderingThreshold:     packetThreshold,
+		PacketThresholdDisabled: h.packetThresholdDisabled,
+		TimeThreshold:           float64(8+h.timeThresholdEighths) / 8,
+		TimerGranularity:        protocol.TimerGranularity,
+	}
+	if initial {
+		ev.InitialCongestionWindow = h.congestionWindow()
+		ev.InitialRTT = h.rttStats.SmoothedRTT()
+		ev.CongestionController = "newreno"
+		if h.prague && h.enableECN {
+			ev.CongestionController = "prague"
+		}
+	}
+	h.qlogger.RecordEvent(ev)
+}
+
 func (h *sentPacketHandler) removeFromBytesInFlight(p *packet) {
-	if p.includedInBytesInFlight {
+	if p.IncludedInBytesInFlight {
 		if p.Length > h.bytesInFlight {
 			panic("negative bytes_in_flight")
 		}
 		h.bytesInFlight -= p.Length
-		p.includedInBytesInFlight = false
+		if p.Outstanding() {
+			h.getPacketNumberSpace(p.EncryptionLevel.PacketNumberSpace()).numOutstanding--
+		}
+		p.IncludedInBytesInFlight = false
 	}
 }
 
 func (h *sentPacketHandler) DropPackets(encLevel protocol.EncryptionLevel, now monotime.Time) {
+	if encLevel == protocol.Encryption1RTT {
+		panic(fmt.Sprintf("Cannot drop keys for encryption level %s", encLevel))
+	}
 	// The server won't await address validation after the handshake is confirmed.
 	// This applies even if we didn't receive an ACK for a Handshake packet.
 	if h.perspective == protocol.PerspectiveClient && encLevel == protocol.EncryptionHandshake {
 		h.peerCompletedAddressValidation = true
 	}
-	// remove outstanding packets from bytes_in_flight
-	if encLevel == protocol.EncryptionInitial || encLevel == protocol.EncryptionHandshake {
-		pnSpace := h.getPacketNumberSpace(encLevel)
-		// We might already have dropped this packet number space.
-		if pnSpace == nil {
-			return
-		}
-		for _, p := range pnSpace.history.Packets() {
-			h.removeFromBytesInFlight(p)
-		}
+	// remove packets from the history and bytes_in_flight
+	pnSpace := h.getPacketNumberSpace(encLevel.PacketNumberSpace())
+	// We might already have dropped this packet number space.
+	if pnSpace == nil {
+		return
 	}
-	// drop the packet history
+	for pn, p := range h.hist.Packets() {
+		if pn > pnSpace.largestSent {
+			break
+		}
+		// no 0-RTT packets are sent after the first 1-RTT packet
+		if encLevel == protocol.Encryption0RTT && p.EncryptionLevel == protocol.Encryption1RTT {
+			break
+		}
+		if p.EncryptionLevel != encLevel {
+			continue
+		}
+		h.removeFromBytesInFlight(p)
+		h.hist.Remove(pn)
+	}
+	if h.qlogger != nil {
+		h.qlogMetricsUpdated()
+	}
+	// drop the packet number space
 	//nolint:exhaustive // Not every packet number space can be dropped.
 	switch encLevel {
 	case protocol.EncryptionInitial:
@@ -222,17 +285,6 @@ func (h *sentPacketHandler) DropPackets(encLevel protocol.EncryptionLevel, now m
 	case protocol.Encryption0RTT:
 		// This function is only called when 0-RTT is rejected,
 		// and not when the client drops 0-RTT keys when the handshake completes.
-		// When 0-RTT is rejected, all application data sent so far becomes invalid.
-		// Delete the packets from the history and remove them from bytes_in_flight.
-		for pn, p := range h.appDataPackets.history.Packets() {
-			if p.EncryptionLevel != protocol.Encryption0RTT {
-				break
-			}
-			h.removeFromBytesInFlight(p)
-			h.appDataPackets.history.Remove(pn)
-		}
-	default:
-		panic(fmt.Sprintf("Cannot drop keys for encryption level %s", encLevel))
 	}
 	if h.qlogger != nil && h.ptoCount != 0 {
 		h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: 0})
@@ -260,17 +312,6 @@ func (h *sentPacketHandler) ReceivedPacket(l protocol.EncryptionLevel, t monotim
 	}
 }
 
-func (h *sentPacketHandler) packetsInFlight() int {
-	packetsInFlight := h.appDataPackets.history.NumOutstanding()
-	if h.handshakePackets != nil {
-		packetsInFlight += h.handshakePackets.history.NumOutstanding()
-	}
-	if h.initialPackets != nil {
-		packetsInFlight += h.initialPackets.history.NumOutstanding()
-	}
-	return packetsInFlight
-}
-
 func (h *sentPacketHandler) SentPacket(
 	t monotime.Time,
 	pn, largestAcked protocol.PacketNumber,
@@ -286,14 +327,19 @@ func (h *sentPacketHandler) SentPacket(
 	h.connStats.BytesSent.Add(uint64(size))
 	h.connStats.PacketsSent.Add(1)
 
-	pnSpace := h.getPacketNumberSpace(encLevel)
-	if h.logger.Debug() && (pnSpace.history.HasOutstandingPackets() || pnSpace.history.HasOutstandingPathProbes()) {
-		for p := max(0, pnSpace.largestSent+1); p < pn; p++ {
-			h.logger.Debugf("Skipping packet number %d", p)
-		}
-	}
-
+	pnSpace := h.getPacketNumberSpace(encLevel.PacketNumberSpace())
 	pnSpace.largestSent = pn
+	if encLevel.PacketNumberSpace() == protocol.PacketNumberSpaceAppData &&
+		h.minPNToRelaxReordering == protocol.InvalidPacketNumber {
+		h.minPNToRelaxReordering = pn
+	}
+	//nolint:exhaustive // Only Initial and Handshake packet numbers are stored separately.
+	switch encLevel {
+	case protocol.EncryptionInitial:
+		h.handshakePNs.Initial = append(h.handshakePNs.Initial, pn)
+	case protocol.EncryptionHandshake:
+		h.handshakePNs.Handshake = append(h.handshakePNs.Handshake, pn)
+	}
 
 	p := getPacket()
 	p.SendTime = t
@@ -303,31 +349,36 @@ func (h *sentPacketHandler) SentPacket(
 	p.LargestAcked = largestAcked
 	p.StreamFrames = streamFrames
 	p.IsPathMTUProbePacket = isPathMTUProbePacket
-	p.isPathProbePacket = isPathProbePacket
+	p.IsPathProbePacket = isPathProbePacket
 	isAckEliciting := p.IsAckEliciting()
 
 	if isPathProbePacket {
-		pnSpace.history.SentPathProbePacket(pn, p)
+		h.hist.SentPathProbePacket(pn, p)
 		h.setLossDetectionTimer(t)
 		return
 	}
 	if isAckEliciting {
 		pnSpace.lastAckElicitingPacketTime = t
 		h.bytesInFlight += size
-		p.includedInBytesInFlight = true
+		p.IncludedInBytesInFlight = true
 		if h.numProbesToSend > 0 {
 			h.numProbesToSend--
 		}
 	}
-
-	cc := h.getCongestionControl()
-	cc.OnPacketSent(t, h.bytesInFlight, pn, size, isAckEliciting)
-
-	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
-		h.ecnTracker.SentPacket(pn, ecn)
+	if custom := h.custom.Load(); custom != nil {
+		custom.OnPacketSent(t, congestionExt.ByteCount(h.bytesInFlight), congestionExt.PacketNumber(pn), congestionExt.ByteCount(size), isAckEliciting)
+	} else {
+		h.congestion.OnPacketSent(t, pn, size, isAckEliciting)
 	}
 
-	pnSpace.history.SentPacket(pn, p)
+	if encLevel == protocol.Encryption1RTT && h.enableECN {
+		h.ecnTracker.SentPacket(t, pn, ecn)
+	}
+
+	if p.Outstanding() {
+		pnSpace.numOutstanding++
+	}
+	h.hist.SentPacket(pn, p)
 	if !isAckEliciting {
 		if !h.peerCompletedAddressValidation {
 			h.setLossDetectionTimer(t)
@@ -341,7 +392,7 @@ func (h *sentPacketHandler) SentPacket(
 }
 
 func (h *sentPacketHandler) qlogMetricsUpdated() {
-	var metricsUpdatedEvent qlog.MetricsUpdated
+	metricsUpdatedEvent := h.lastMetrics
 	var updated bool
 	if h.rttStats.HasMeasurement() {
 		if h.lastMetrics.MinRTT != h.rttStats.MinRTT() {
@@ -365,7 +416,7 @@ func (h *sentPacketHandler) qlogMetricsUpdated() {
 			updated = true
 		}
 	}
-	if cwnd := h.getCongestionControl().GetCongestionWindow(); h.lastMetrics.CongestionWindow != int(cwnd) {
+	if cwnd := h.congestionWindow(); h.lastMetrics.CongestionWindow != int(cwnd) {
 		metricsUpdatedEvent.CongestionWindow = int(cwnd)
 		h.lastMetrics.CongestionWindow = metricsUpdatedEvent.CongestionWindow
 		updated = true
@@ -375,7 +426,7 @@ func (h *sentPacketHandler) qlogMetricsUpdated() {
 		h.lastMetrics.BytesInFlight = metricsUpdatedEvent.BytesInFlight
 		updated = true
 	}
-	packetsInFlight := h.packetsInFlight()
+	packetsInFlight := h.hist.NumOutstanding()
 	if h.lastMetrics.PacketsInFlight != packetsInFlight {
 		metricsUpdatedEvent.PacketsInFlight = packetsInFlight
 		h.lastMetrics.PacketsInFlight = metricsUpdatedEvent.PacketsInFlight
@@ -386,13 +437,13 @@ func (h *sentPacketHandler) qlogMetricsUpdated() {
 	}
 }
 
-func (h *sentPacketHandler) getPacketNumberSpace(encLevel protocol.EncryptionLevel) *packetNumberSpace {
-	switch encLevel {
-	case protocol.EncryptionInitial:
+func (h *sentPacketHandler) getPacketNumberSpace(space protocol.PacketNumberSpace) *packetNumberSpace {
+	switch space {
+	case protocol.PacketNumberSpaceInitial:
 		return h.initialPackets
-	case protocol.EncryptionHandshake:
+	case protocol.PacketNumberSpaceHandshake:
 		return h.handshakePackets
-	case protocol.Encryption0RTT, protocol.Encryption1RTT:
+	case protocol.PacketNumberSpaceAppData:
 		return h.appDataPackets
 	default:
 		panic("invalid packet number space")
@@ -400,7 +451,13 @@ func (h *sentPacketHandler) getPacketNumberSpace(encLevel protocol.EncryptionLev
 }
 
 func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) (bool /* contained 1-RTT packet */, error) {
-	pnSpace := h.getPacketNumberSpace(encLevel)
+	acked1RTTPacket, err := h.receivedAck(ack, encLevel, rcvTime)
+	h.connStats.CongestionWindow.Store(uint64(h.congestionWindow()))
+	return acked1RTTPacket, err
+}
+
+func (h *sentPacketHandler) receivedAck(ack *wire.AckFrame, encLevel protocol.EncryptionLevel, rcvTime monotime.Time) (bool, error) {
+	pnSpace := h.getPacketNumberSpace(encLevel.PacketNumberSpace())
 
 	largestAcked := ack.LargestAcked()
 	if largestAcked > pnSpace.largestSent {
@@ -419,19 +476,17 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 		h.setLossDetectionTimer(rcvTime)
 	}
 
+	custom := h.custom.Load()
 	priorInFlight := h.bytesInFlight
 	ackedPackets, hasAckEliciting, err := h.detectAndRemoveAckedPackets(ack, encLevel)
 	if err != nil {
 		return false, err
 	}
-
-	cc := h.getCongestionControl()
-
 	// update the RTT, if:
 	// * the largest acked is newly acknowledged, AND
 	// * at least one new ack-eliciting packet was acknowledged
 	if len(ackedPackets) > 0 {
-		if p := ackedPackets[len(ackedPackets)-1]; p.PacketNumber == ack.LargestAcked() && !p.isPathProbePacket && hasAckEliciting {
+		if p := ackedPackets[len(ackedPackets)-1]; p.PacketNumber == ack.LargestAcked() && !p.IsPathProbePacket && hasAckEliciting {
 			// don't use the ack delay for Initial and Handshake packets
 			var ackDelay time.Duration
 			if encLevel == protocol.Encryption1RTT {
@@ -444,65 +499,92 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 				}
 				h.largestAckedTime = p.SendTime
 			}
-			cc.MaybeExitSlowStart()
+			if custom != nil {
+				custom.MaybeExitSlowStart()
+			} else {
+				h.congestion.MaybeExitSlowStart()
+			}
 		}
 	}
 
-	// A valid ACK can acknowledge previously lost packets even if it is reordered
-	// or doesn't acknowledge any outstanding packets.
+	// Detect spurious losses even if no outstanding packets were newly acknowledged.
+	var spuriousLosses []protocol.PacketNumber
+	var timeThresholdIncreased bool
 	if encLevel == protocol.Encryption1RTT {
-		h.detectSpuriousLosses(ack, rcvTime.Add(-min(ack.DelayTime, h.rttStats.MaxAckDelay())))
+		spuriousLosses, timeThresholdIncreased = h.detectSpuriousLosses(
+			ack,
+			rcvTime.Add(-min(ack.DelayTime, h.rttStats.MaxAckDelay())),
+		)
+		// clean up lost packet history
 		h.lostPackets.DeleteBefore(rcvTime.Add(-3 * h.rttStats.PTO(false)))
 	}
+	if len(ackedPackets) > 0 {
+		// Only inform the ECN tracker about new 1-RTT ACKs if the ACK increases the largest acked.
+		if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && largestAcked > pnSpace.largestAcked {
+			if newECNCE := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE)); newECNCE > 0 {
+				if custom != nil {
+					custom.OnCongestionEvent(congestionExt.PacketNumber(largestAcked), 0, congestionExt.ByteCount(priorInFlight))
+				} else {
+					h.congestion.OnECNCongestionEvent(largestAcked, newECNCE, rcvTime)
+				}
+			}
+		}
+
+		pnSpace.largestAcked = max(pnSpace.largestAcked, largestAcked)
+	}
+	// new acked packets can advance largestAcked or update the RTT,
+	// and a larger time threshold moves the loss deadline
+	if len(ackedPackets) > 0 || timeThresholdIncreased {
+		h.detectLostPackets(rcvTime, encLevel, custom)
+		if encLevel == protocol.Encryption1RTT {
+			h.detectLostPathProbes(rcvTime)
+		}
+	}
+	// report spurious losses after any new congestion events from this ACK
+	if custom == nil {
+		for _, pn := range spuriousLosses {
+			h.congestion.OnSpuriousLoss(pn)
+		}
+	}
 	if len(ackedPackets) == 0 {
+		if custom != nil {
+			custom.finish(priorInFlight, rcvTime)
+		}
+		if len(spuriousLosses) > 0 && h.qlogger != nil {
+			h.qlogMetricsUpdated()
+		}
+		if timeThresholdIncreased {
+			h.setLossDetectionTimer(rcvTime)
+		}
 		return false, nil
 	}
 
-	// Only inform the ECN tracker about new 1-RTT ACKs if the ACK increases the largest acked.
-	if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil && largestAcked > pnSpace.largestAcked {
-		congested := h.ecnTracker.HandleNewlyAcked(ackedPackets, int64(ack.ECT0), int64(ack.ECT1), int64(ack.ECNCE))
-		if congested {
-			cc.OnCongestionEvent(largestAcked, 0, priorInFlight)
-		}
-	}
-
-	pnSpace.largestAcked = max(pnSpace.largestAcked, largestAcked)
-
-	h.detectLostPackets(rcvTime, encLevel)
-	h.ackedPacketsInfo = h.ackedPacketsInfo[:0]
-	if encLevel == protocol.Encryption1RTT {
-		h.detectLostPathProbes(rcvTime)
-	}
 	var acked1RTTPacket bool
 	for _, p := range ackedPackets {
-		if p.includedInBytesInFlight {
-			cc.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
-			h.ackedPacketsInfo = append(h.ackedPacketsInfo, congestionExt.AckedPacketInfo{
-				PacketNumber: congestionExt.PacketNumber(p.PacketNumber),
-				BytesAcked:   congestionExt.ByteCount(p.Length),
-			})
+		if p.IncludedInBytesInFlight {
+			if custom != nil {
+				custom.onPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
+			} else {
+				h.congestion.OnPacketAcked(p.PacketNumber, p.Length, priorInFlight, rcvTime)
+			}
 		}
 		if p.EncryptionLevel == protocol.Encryption1RTT {
 			acked1RTTPacket = true
 		}
 		h.removeFromBytesInFlight(p.packet)
-		if !p.isPathProbePacket {
+		if !p.IsPathProbePacket {
 			putPacket(p.packet)
 		}
 	}
 
-	if cex, ok := h.getCongestionControl().(congestion.SendAlgorithmEx); ok &&
-		(len(h.ackedPacketsInfo) != 0 || len(h.lostPacketsInfo) != 0) {
-		cex.OnCongestionEventEx(priorInFlight, rcvTime, h.ackedPacketsInfo, h.lostPacketsInfo)
+	if custom != nil {
+		custom.finish(priorInFlight, rcvTime)
 	}
-
 	// After this point, we must not use ackedPackets any longer!
 	// We've already returned the buffers.
 	ackedPackets = nil    //nolint:ineffassign // This is just to be on the safe side.
 	clear(h.ackedPackets) // make sure the memory is released
 	h.ackedPackets = h.ackedPackets[:0]
-	h.ackedPacketsInfo = nil
-	h.lostPacketsInfo = nil
 
 	// Reset the pto_count unless the client is unsure if the server has validated the client's address.
 	if h.peerCompletedAddressValidation {
@@ -521,9 +603,10 @@ func (h *sentPacketHandler) ReceivedAck(ack *wire.AckFrame, encLevel protocol.En
 	return acked1RTTPacket, nil
 }
 
-func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime monotime.Time) {
+func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime monotime.Time) (_ []protocol.PacketNumber, timeThresholdIncreased bool) {
 	var maxPacketReordering protocol.PacketNumber
 	var maxTimeReordering time.Duration
+	var packetThresholdChanged bool
 	ackRangeIdx := len(ack.AckRanges) - 1
 	var spuriousLosses []protocol.PacketNumber
 	for pn, sendTime := range h.lostPackets.All() {
@@ -536,10 +619,16 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 			continue
 		}
 		if pn <= ackRange.Largest {
-			packetReordering := h.appDataPackets.history.Difference(ack.LargestAcked(), pn)
+			if !h.packetThresholdDisabled {
+				h.packetThresholdDisabled = true
+				packetThresholdChanged = true
+			}
+			packetReordering := h.hist.Difference(ack.LargestAcked(), pn)
 			timeReordering := ackTime.Sub(sendTime)
 			maxPacketReordering = max(maxPacketReordering, packetReordering)
-			maxTimeReordering = max(maxTimeReordering, timeReordering)
+			if h.minPNToRelaxReordering != protocol.InvalidPacketNumber && pn >= h.minPNToRelaxReordering {
+				maxTimeReordering = max(maxTimeReordering, timeReordering)
+			}
 
 			if h.qlogger != nil {
 				h.qlogger.RecordEvent(qlog.SpuriousLoss{
@@ -554,9 +643,22 @@ func (h *sentPacketHandler) detectSpuriousLosses(ack *wire.AckFrame, ackTime mon
 	}
 	for _, pn := range spuriousLosses {
 		length := h.lostPackets.Delete(pn)
-		h.connStats.PacketsLost.Add(^uint64(0)) // subtract one
-		h.connStats.BytesLost.Add(uint64(-length))
+		h.connStats.PacketsLost.Add(-1)
+		h.connStats.BytesLost.Add(-int64(length))
 	}
+	lossDelay := max(
+		max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT())*time.Duration(8+h.timeThresholdEighths)/8,
+		protocol.TimerGranularity,
+	)
+	if maxTimeReordering > lossDelay && h.timeThresholdEighths < maxTimeThresholdEighths {
+		h.timeThresholdEighths = min(2*h.timeThresholdEighths, maxTimeThresholdEighths)
+		h.minPNToRelaxReordering = protocol.InvalidPacketNumber
+		timeThresholdIncreased = true
+	}
+	if packetThresholdChanged || timeThresholdIncreased {
+		h.qlogRecoveryParametersSet(false)
+	}
+	return spuriousLosses, timeThresholdIncreased
 }
 
 // Packets are returned in ascending packet number order.
@@ -568,10 +670,8 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 		return nil, false, errors.New("ackhandler BUG: ackedPackets slice not empty")
 	}
 
-	pnSpace := h.getPacketNumberSpace(encLevel)
-
 	if encLevel == protocol.Encryption1RTT {
-		for p := range pnSpace.history.SkippedPackets() {
+		for p := range h.hist.SkippedPackets() {
 			if ack.AcksPacket(p) {
 				return nil, false, &qerr.TransportError{
 					ErrorCode:    qerr.ProtocolViolation,
@@ -584,13 +684,16 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 	var ackRangeIndex int
 	lowestAcked := ack.LowestAcked()
 	largestAcked := ack.LargestAcked()
-	for pn, p := range pnSpace.history.Packets() {
+	for pn, p := range h.hist.Packets() {
 		// ignore packets below the lowest acked
 		if pn < lowestAcked {
 			continue
 		}
 		if pn > largestAcked {
 			break
+		}
+		if p.EncryptionLevel.PacketNumberSpace() != encLevel.PacketNumberSpace() {
+			continue
 		}
 
 		if ack.HasMissingRanges() {
@@ -608,8 +711,8 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 				return nil, false, fmt.Errorf("BUG: ackhandler would have acked wrong packet %d, while evaluating range %d -> %d", pn, ackRange.Smallest, ackRange.Largest)
 			}
 		}
-		if p.isPathProbePacket {
-			probePacket := pnSpace.history.RemovePathProbe(pn)
+		if p.IsPathProbePacket {
+			probePacket := h.hist.RemovePathProbe(pn)
 			// the probe packet might already have been declared lost
 			if probePacket != nil {
 				h.ackedPackets = append(h.ackedPackets, packetWithPacketNumber{PacketNumber: pn, packet: probePacket})
@@ -644,7 +747,7 @@ func (h *sentPacketHandler) detectAndRemoveAckedPackets(
 				f.Handler.OnAcked(f.Frame)
 			}
 		}
-		if err := pnSpace.history.Remove(p.PacketNumber); err != nil {
+		if err := h.hist.Remove(p.PacketNumber); err != nil {
 			return nil, false, err
 		}
 	}
@@ -694,14 +797,14 @@ func (h *sentPacketHandler) getPTOTimeAndSpace(now monotime.Time) (pto monotime.
 		return t, protocol.EncryptionHandshake
 	}
 
-	if h.initialPackets != nil && h.initialPackets.history.HasOutstandingPackets() &&
+	if h.initialPackets != nil && h.initialPackets.numOutstanding > 0 &&
 		!h.initialPackets.lastAckElicitingPacketTime.IsZero() {
 		encLevel = protocol.EncryptionInitial
 		if t := h.initialPackets.lastAckElicitingPacketTime; !t.IsZero() {
 			pto = t.Add(h.getScaledPTO(false))
 		}
 	}
-	if h.handshakePackets != nil && h.handshakePackets.history.HasOutstandingPackets() &&
+	if h.handshakePackets != nil && h.handshakePackets.numOutstanding > 0 &&
 		!h.handshakePackets.lastAckElicitingPacketTime.IsZero() {
 		t := h.handshakePackets.lastAckElicitingPacketTime.Add(h.getScaledPTO(false))
 		if pto.IsZero() || (!t.IsZero() && t.Before(pto)) {
@@ -709,7 +812,7 @@ func (h *sentPacketHandler) getPTOTimeAndSpace(now monotime.Time) (pto monotime.
 			encLevel = protocol.EncryptionHandshake
 		}
 	}
-	if h.handshakeConfirmed && h.appDataPackets.history.HasOutstandingPackets() &&
+	if h.handshakeConfirmed && h.appDataPackets.numOutstanding > 0 &&
 		!h.appDataPackets.lastAckElicitingPacketTime.IsZero() {
 		t := h.appDataPackets.lastAckElicitingPacketTime.Add(h.getScaledPTO(true))
 		if pto.IsZero() || (!t.IsZero() && t.Before(pto)) {
@@ -721,10 +824,10 @@ func (h *sentPacketHandler) getPTOTimeAndSpace(now monotime.Time) (pto monotime.
 }
 
 func (h *sentPacketHandler) hasOutstandingCryptoPackets() bool {
-	if h.initialPackets != nil && h.initialPackets.history.HasOutstandingPackets() {
+	if h.initialPackets != nil && h.initialPackets.numOutstanding > 0 {
 		return true
 	}
-	if h.handshakePackets != nil && h.handshakePackets.history.HasOutstandingPackets() {
+	if h.handshakePackets != nil && h.handshakePackets.numOutstanding > 0 {
 		return true
 	}
 	return false
@@ -739,15 +842,15 @@ func (h *sentPacketHandler) setLossDetectionTimer(now monotime.Time) {
 	if !hasAlarm && !oldAlarm.Time.IsZero() {
 		h.logger.Debugf("Canceling loss detection timer.")
 		if h.qlogger != nil {
-			h.qlogger.RecordEvent(qlog.LossTimerUpdated{
-				Type: qlog.LossTimerUpdateTypeCancelled,
+			h.qlogger.RecordEvent(qlog.TimerUpdated{
+				Type: qlog.TimerEventTypeCancelled,
 			})
 		}
 	}
 
 	if h.qlogger != nil && hasAlarm && newAlarm != oldAlarm {
-		h.qlogger.RecordEvent(qlog.LossTimerUpdated{
-			Type:      qlog.LossTimerUpdateTypeSet,
+		h.qlogger.RecordEvent(qlog.TimerUpdated{
+			Type:      qlog.TimerEventTypeSet,
 			TimerType: newAlarm.TimerType,
 			EncLevel:  newAlarm.EncryptionLevel,
 			Time:      newAlarm.Time.ToTime(),
@@ -756,9 +859,11 @@ func (h *sentPacketHandler) setLossDetectionTimer(now monotime.Time) {
 }
 
 func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
-	// cancel the alarm if no packets are outstanding
-	if h.peerCompletedAddressValidation && !h.hasOutstandingCryptoPackets() &&
-		!h.appDataPackets.history.HasOutstandingPackets() && !h.appDataPackets.history.HasOutstandingPathProbes() {
+	lossTime, encLevel := h.getLossTimeAndSpace()
+	// Cancel the alarm if no packets are outstanding.
+	// MTU probes and ACK-only packets aren't outstanding, but can have a loss time.
+	if lossTime.IsZero() && h.peerCompletedAddressValidation &&
+		!h.hist.HasOutstandingPackets() && !h.hist.HasOutstandingPathProbes() {
 		return alarmTimer{}
 	}
 
@@ -768,14 +873,13 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 	}
 
 	var pathProbeLossTime monotime.Time
-	if h.appDataPackets.history.HasOutstandingPathProbes() {
-		if _, p := h.appDataPackets.history.FirstOutstandingPathProbe(); p != nil {
+	if h.hist.HasOutstandingPathProbes() {
+		if _, p := h.hist.FirstOutstandingPathProbe(); p != nil {
 			pathProbeLossTime = p.SendTime.Add(pathProbePacketLossTimeout)
 		}
 	}
 
 	// early retransmit timer or time loss detection
-	lossTime, encLevel := h.getLossTimeAndSpace()
 	if !lossTime.IsZero() && (pathProbeLossTime.IsZero() || lossTime.Before(pathProbeLossTime)) {
 		return alarmTimer{
 			Time:            lossTime,
@@ -784,7 +888,8 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 		}
 	}
 	ptoTime, encLevel := h.getPTOTimeAndSpace(now)
-	if !ptoTime.IsZero() && (pathProbeLossTime.IsZero() || ptoTime.Before(pathProbeLossTime)) {
+	// The PTO timer is not armed while a loss time is set (RFC 9002, Appendix A.8).
+	if lossTime.IsZero() && !ptoTime.IsZero() && (pathProbeLossTime.IsZero() || ptoTime.Before(pathProbeLossTime)) {
 		return alarmTimer{
 			Time:            ptoTime,
 			TimerType:       qlog.TimerTypePTO,
@@ -802,51 +907,90 @@ func (h *sentPacketHandler) lossDetectionTime(now monotime.Time) alarmTimer {
 }
 
 func (h *sentPacketHandler) detectLostPathProbes(now monotime.Time) {
-	if !h.appDataPackets.history.HasOutstandingPathProbes() {
+	if !h.hist.HasOutstandingPathProbes() {
 		return
 	}
 	lossTime := now.Add(-pathProbePacketLossTimeout)
 	// RemovePathProbe cannot be called while iterating.
 	var lostPathProbes []packetWithPacketNumber
-	for pn, p := range h.appDataPackets.history.PathProbes() {
+	for pn, p := range h.hist.PathProbes() {
 		if !p.SendTime.After(lossTime) {
 			lostPathProbes = append(lostPathProbes, packetWithPacketNumber{PacketNumber: pn, packet: p})
 		}
 	}
 	for _, p := range lostPathProbes {
+		if h.qlogger != nil {
+			h.qlogger.RecordEvent(qlog.PacketLost{
+				Header: qlog.PacketHeader{
+					PacketType:   qlog.EncryptionLevelToPacketType(p.EncryptionLevel),
+					PacketNumber: p.PacketNumber,
+				},
+			})
+		}
 		for _, f := range p.Frames {
 			f.Handler.OnLost(f.Frame)
 		}
-		h.appDataPackets.history.RemovePathProbe(p.PacketNumber)
+		h.hist.RemovePathProbe(p.PacketNumber)
 	}
 }
 
-func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protocol.EncryptionLevel) {
-	h.lostPacketsInfo = h.lostPacketsInfo[:0]
-	pnSpace := h.getPacketNumberSpace(encLevel)
+func countPacketNumbers(pns []protocol.PacketNumber, lower, upper protocol.PacketNumber) protocol.PacketNumber {
+	if len(pns) == 0 || pns[len(pns)-1] <= lower {
+		return 0
+	}
+	var count protocol.PacketNumber
+	for _, pn := range pns {
+		if pn > lower && pn <= upper {
+			count++
+		}
+	}
+	return count
+}
+
+func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protocol.EncryptionLevel, custom *ccAdapter) {
+	priorInFlight := h.bytesInFlight
+	pnSpace := h.getPacketNumberSpace(encLevel.PacketNumberSpace())
 	pnSpace.lossTime = 0
+	space := encLevel.PacketNumberSpace()
+	usePacketThreshold := space != protocol.PacketNumberSpaceAppData || !h.packetThresholdDisabled
+	timeThresholdEighths := uint8(defaultTimeThresholdEighths)
+	if space == protocol.PacketNumberSpaceAppData {
+		timeThresholdEighths = h.timeThresholdEighths
+	}
 
-	maxRTT := float64(max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT()))
-	lossDelay := time.Duration(timeThreshold * maxRTT)
-
-	// Minimum time of granularity before packets are deemed lost.
-	lossDelay = max(lossDelay, protocol.TimerGranularity)
+	lossDelay := max(
+		max(h.rttStats.LatestRTT(), h.rttStats.SmoothedRTT())*time.Duration(8+timeThresholdEighths)/8,
+		protocol.TimerGranularity,
+	)
 
 	// Packets sent before this time are deemed lost.
 	lostSendTime := now.Add(-lossDelay)
 
-	cc := h.getCongestionControl()
-
-	priorInFlight := h.bytesInFlight
-	for pn, p := range pnSpace.history.Packets() {
+	for pn, p := range h.hist.Packets() {
 		if pn > pnSpace.largestAcked {
 			break
 		}
+		if p.EncryptionLevel.PacketNumberSpace() != space {
+			continue
+		}
 
+		var distance protocol.PacketNumber
+		switch space {
+		case protocol.PacketNumberSpaceInitial:
+			distance = countPacketNumbers(h.handshakePNs.Initial, pn, pnSpace.largestAcked)
+		case protocol.PacketNumberSpaceHandshake:
+			distance = countPacketNumbers(h.handshakePNs.Handshake, pn, pnSpace.largestAcked)
+		case protocol.PacketNumberSpaceAppData:
+			distance = h.hist.Difference(pnSpace.largestAcked, pn)
+			if h.handshakePNs != nil {
+				distance -= countPacketNumbers(h.handshakePNs.Initial, pn, pnSpace.largestAcked)
+				distance -= countPacketNumbers(h.handshakePNs.Handshake, pn, pnSpace.largestAcked)
+			}
+		}
 		var packetLost bool
 		if !p.SendTime.After(lostSendTime) {
 			packetLost = true
-			if !p.isPathProbePacket && p.IsAckEliciting() {
+			if !p.IsPathProbePacket {
 				if h.logger.Debug() {
 					h.logger.Debugf("\tlost packet %d (time threshold)", pn)
 				}
@@ -856,13 +1000,14 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 							PacketType:   qlog.EncryptionLevelToPacketType(p.EncryptionLevel),
 							PacketNumber: pn,
 						},
-						Trigger: qlog.PacketLossTimeThreshold,
+						IsMTUProbePacket: p.IsPathMTUProbePacket,
+						Trigger:          qlog.PacketLossTimeThreshold,
 					})
 				}
 			}
-		} else if pnSpace.history.Difference(pnSpace.largestAcked, pn) >= packetThreshold {
+		} else if usePacketThreshold && distance >= packetThreshold {
 			packetLost = true
-			if !p.isPathProbePacket && p.IsAckEliciting() {
+			if !p.IsPathProbePacket {
 				if h.logger.Debug() {
 					h.logger.Debugf("\tlost packet %d (reordering threshold)", pn)
 				}
@@ -872,7 +1017,8 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 							PacketType:   qlog.EncryptionLevelToPacketType(p.EncryptionLevel),
 							PacketNumber: pn,
 						},
-						Trigger: qlog.PacketLossReorderingThreshold,
+						IsMTUProbePacket: p.IsPathMTUProbePacket,
+						Trigger:          qlog.PacketLossReorderingThreshold,
 					})
 				}
 			}
@@ -885,27 +1031,43 @@ func (h *sentPacketHandler) detectLostPackets(now monotime.Time, encLevel protoc
 			pnSpace.lossTime = lossTime
 		}
 		if packetLost {
-			pnSpace.history.DeclareLost(pn)
-			if !p.isPathProbePacket && p.IsAckEliciting() {
+			if p.Outstanding() && space == protocol.PacketNumberSpaceAppData {
+				h.lostPackets.Add(pn, p.SendTime, p.Length)
+			}
+			h.hist.DeclareLost(pn)
+			if p.IsPathProbePacket {
+				continue
+			}
+			if p.IsAckEliciting() {
 				// the bytes in flight need to be reduced no matter if the frames in this packet will be retransmitted
 				h.removeFromBytesInFlight(p)
 				h.queueFramesForRetransmission(p)
+				// Extended controllers account for all bytes in flight. An MTU
+				// probe is a loss for accounting, but not a congestion signal.
+				if custom != nil {
+					custom.recordLoss(pn, p.Length)
+				}
 				if !p.IsPathMTUProbePacket {
 					h.connStats.PacketsLost.Add(1)
-					h.connStats.BytesLost.Add(uint64(p.Length))
-					if pnSpace == h.appDataPackets {
-						h.lostPackets.Add(pn, p.SendTime, p.Length)
+					h.connStats.BytesLost.Add(int64(p.Length))
+					if custom != nil {
+						custom.OnCongestionEvent(congestionExt.PacketNumber(pn), congestionExt.ByteCount(p.Length), congestionExt.ByteCount(priorInFlight))
+					} else {
+						h.congestion.OnCongestionEvent(pn)
 					}
-					cc.OnCongestionEvent(pn, p.Length, priorInFlight)
-				}
-				h.lostPacketsInfo = append(h.lostPacketsInfo, congestionExt.LostPacketInfo{
-					PacketNumber: congestionExt.PacketNumber(pn),
-					BytesLost:    congestionExt.ByteCount(p.Length),
-				})
-				if encLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
-					h.ecnTracker.LostPacket(pn)
 				}
 			}
+			// ECN validation fails if all ECN-marked packets are lost, including ACK-only packets.
+			if p.EncryptionLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
+				h.ecnTracker.LostPacket(pn)
+			}
+		}
+	}
+	if h.handshakeConfirmed && h.handshakePNs != nil {
+		firstPN := h.hist.FirstPacketNumber()
+		highestPN := h.handshakePNs.Highest()
+		if firstPN == protocol.InvalidPacketNumber || highestPN == protocol.InvalidPacketNumber || firstPN > highestPN {
+			h.handshakePNs = nil
 		}
 	}
 }
@@ -917,26 +1079,33 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		h.detectLostPathProbes(now)
 	}
 
-	priorInFlight := h.bytesInFlight
 	earliestLossTime, encLevel := h.getLossTimeAndSpace()
 	if !earliestLossTime.IsZero() {
+		// the path probe timer can expire before the loss time
+		if earliestLossTime.After(now) {
+			return nil
+		}
 		if h.logger.Debug() {
 			h.logger.Debugf("Loss detection alarm fired in loss timer mode. Loss time: %s", earliestLossTime)
 		}
 		if h.qlogger != nil {
-			h.qlogger.RecordEvent(qlog.LossTimerUpdated{
-				Type:      qlog.LossTimerUpdateTypeExpired,
+			h.qlogger.RecordEvent(qlog.TimerUpdated{
+				Type:      qlog.TimerEventTypeExpired,
 				TimerType: qlog.TimerTypeACK,
 				EncLevel:  encLevel,
 			})
 		}
 		// Early retransmit or time loss detection
-		h.detectLostPackets(now, encLevel)
-
-		if cex, ok := h.getCongestionControl().(congestion.SendAlgorithmEx); ok &&
-			len(h.lostPacketsInfo) != 0 {
-			cex.OnCongestionEventEx(priorInFlight, now, nil, h.lostPacketsInfo)
+		custom := h.custom.Load()
+		priorInFlight := h.bytesInFlight
+		h.detectLostPackets(now, encLevel, custom)
+		if custom != nil {
+			custom.finish(priorInFlight, now)
 		}
+		if h.qlogger != nil {
+			h.qlogMetricsUpdated()
+		}
+		h.connStats.CongestionWindow.Store(uint64(h.congestionWindow()))
 		return nil
 	}
 
@@ -947,6 +1116,9 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 	// actually packets outstanding.
 	if h.bytesInFlight == 0 && !h.peerCompletedAddressValidation {
 		h.ptoCount++
+		if h.qlogger != nil {
+			h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: h.ptoCount})
+		}
 		h.numProbesToSend++
 		if h.initialPackets != nil {
 			h.ptoMode = SendPTOInitial
@@ -959,11 +1131,11 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 	}
 
 	ptoTime, encLevel := h.getPTOTimeAndSpace(now)
-	if ptoTime.IsZero() {
+	if ptoTime.IsZero() || ptoTime.After(now) {
 		return nil
 	}
-	ps := h.getPacketNumberSpace(encLevel)
-	if !ps.history.HasOutstandingPackets() && !ps.history.HasOutstandingPathProbes() && !h.peerCompletedAddressValidation {
+	ps := h.getPacketNumberSpace(encLevel.PacketNumberSpace())
+	if ps.numOutstanding == 0 && (encLevel != protocol.Encryption1RTT || !h.hist.HasOutstandingPathProbes()) && !h.peerCompletedAddressValidation {
 		return nil
 	}
 	h.ptoCount++
@@ -971,8 +1143,8 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		h.logger.Debugf("Loss detection alarm for %s fired in PTO mode. PTO count: %d", encLevel, h.ptoCount)
 	}
 	if h.qlogger != nil {
-		h.qlogger.RecordEvent(qlog.LossTimerUpdated{
-			Type:      qlog.LossTimerUpdateTypeExpired,
+		h.qlogger.RecordEvent(qlog.TimerUpdated{
+			Type:      qlog.TimerEventTypeExpired,
 			TimerType: qlog.TimerTypePTO,
 			EncLevel:  encLevel,
 		})
@@ -987,8 +1159,8 @@ func (h *sentPacketHandler) OnLossDetectionTimeout(now monotime.Time) error {
 		h.ptoMode = SendPTOHandshake
 	case protocol.Encryption1RTT:
 		// skip a packet number in order to elicit an immediate ACK
-		pn := h.PopPacketNumber(protocol.Encryption1RTT)
-		h.getPacketNumberSpace(protocol.Encryption1RTT).history.SkippedPacket(pn)
+		pn := h.PopPacketNumber(protocol.PacketNumberSpaceAppData)
+		h.hist.SkippedPacket(pn)
 		h.ptoMode = SendPTOAppData
 	default:
 		return fmt.Errorf("PTO timer in unexpected encryption level: %s", encLevel)
@@ -1004,11 +1176,18 @@ func (h *sentPacketHandler) ECNMode(isShortHeaderPacket bool) protocol.ECN {
 	if !h.enableECN {
 		return protocol.ECNUnsupported
 	}
-	if !isShortHeaderPacket {
+	// Before handshake confirmation, 1-RTT packets might be coalesced with long header packets.
+	if !isShortHeaderPacket || !h.handshakeConfirmed {
 		return protocol.ECNNon
 	}
 	return h.ecnTracker.Mode()
 }
+
+// minDatagramRoomForSizing is the least room left in a datagram that is still
+// used to size the next packet number. The imitated client needs the room to
+// fit a header before it caps a packet to it; below that it keeps the full
+// datagram size. A header size is not a constant, so this approximates it.
+const minDatagramRoomForSizing protocol.ByteCount = 40
 
 // packetNumberSizingUnit is the packet size the congestion window is expressed
 // in when deriving the packet number length. The imitated client coalesces a
@@ -1023,26 +1202,25 @@ func (h *sentPacketHandler) packetNumberSizingUnit() protocol.ByteCount {
 	return h.maxDatagramSize
 }
 
-func (h *sentPacketHandler) PeekPacketNumber(encLevel protocol.EncryptionLevel) (protocol.PacketNumber, protocol.PacketNumberLen) {
-	pnSpace := h.getPacketNumberSpace(encLevel)
-	pn := pnSpace.pns.Peek()
+func (h *sentPacketHandler) PeekPacketNumber(space protocol.PacketNumberSpace) (protocol.PacketNumber, protocol.PacketNumberLen) {
+	pnSpace := h.getPacketNumberSpace(space)
+	pn := h.pns.Peek(space == protocol.PacketNumberSpaceAppData)
 	// See section 17.1 of RFC 9000.
 	if h.shortPacketNumbers {
 		var cwndPackets protocol.PacketNumber
 		if size := h.packetNumberSizingUnit(); size > 0 {
-			cwndPackets = protocol.PacketNumber(h.getCongestionControl().GetCongestionWindow() / size)
+			cwndPackets = protocol.PacketNumber(h.congestionWindow() / size)
 		}
 		return pn, protocol.PacketNumberLengthForHeaderChrome(pn, pnSpace.largestAcked, cwndPackets)
 	}
 	return pn, protocol.PacketNumberLengthForHeader(pn, pnSpace.largestAcked)
 }
 
-func (h *sentPacketHandler) PopPacketNumber(encLevel protocol.EncryptionLevel) protocol.PacketNumber {
-	pnSpace := h.getPacketNumberSpace(encLevel)
-	skipped, pn := pnSpace.pns.Pop()
+func (h *sentPacketHandler) PopPacketNumber(space protocol.PacketNumberSpace) protocol.PacketNumber {
+	skipped, pn := h.pns.Pop(space == protocol.PacketNumberSpaceAppData)
 	if skipped {
 		skippedPN := pn - 1
-		pnSpace.history.SkippedPacket(skippedPN)
+		h.hist.SkippedPacket(skippedPN)
 		if h.logger.Debug() {
 			h.logger.Debugf("Skipping packet number %d", skippedPN)
 		}
@@ -1051,13 +1229,7 @@ func (h *sentPacketHandler) PopPacketNumber(encLevel protocol.EncryptionLevel) p
 }
 
 func (h *sentPacketHandler) SendMode(now monotime.Time) SendMode {
-	numTrackedPackets := h.appDataPackets.history.Len()
-	if h.initialPackets != nil {
-		numTrackedPackets += h.initialPackets.history.Len()
-	}
-	if h.handshakePackets != nil {
-		numTrackedPackets += h.handshakePackets.history.Len()
-	}
+	numTrackedPackets := h.hist.Len()
 
 	if h.isAmplificationLimited() {
 		h.logger.Debugf("Amplification window limited. Received %d bytes, already sent out %d bytes", h.bytesReceived, h.bytesSent)
@@ -1077,10 +1249,16 @@ func (h *sentPacketHandler) SendMode(now monotime.Time) SendMode {
 		return h.ptoMode
 	}
 	// Only send ACKs if we're congestion limited.
-	cc := h.getCongestionControl()
-	if !cc.CanSend(h.bytesInFlight) {
+	custom := h.custom.Load()
+	var canSend bool
+	if custom != nil {
+		canSend = custom.CanSend(congestionExt.ByteCount(h.bytesInFlight))
+	} else {
+		canSend = h.congestion.CanSend(h.bytesInFlight)
+	}
+	if !canSend {
 		if h.logger.Debug() {
-			h.logger.Debugf("Congestion limited: bytes in flight %d, window %d", h.bytesInFlight, cc.GetCongestionWindow())
+			h.logger.Debugf("Congestion limited: bytes in flight %d, window %d", h.bytesInFlight, h.congestionWindow())
 		}
 		return SendAck
 	}
@@ -1090,23 +1268,31 @@ func (h *sentPacketHandler) SendMode(now monotime.Time) SendMode {
 		}
 		return SendAck
 	}
-	if !cc.HasPacingBudget(now) {
+	if custom != nil {
+		if !custom.HasPacingBudget(now) {
+			return SendPacingLimited
+		}
+	} else if !h.congestion.HasPacingBudget(now) {
 		return SendPacingLimited
 	}
 	return SendAny
 }
 
 func (h *sentPacketHandler) TimeUntilSend() monotime.Time {
-	return h.getCongestionControl().TimeUntilSend(h.bytesInFlight)
+	if custom := h.custom.Load(); custom != nil {
+		return custom.TimeUntilSend(congestionExt.ByteCount(h.bytesInFlight))
+	}
+	return h.congestion.TimeUntilSend()
 }
 
 func (h *sentPacketHandler) SetMaxDatagramSize(s protocol.ByteCount) {
 	h.maxDatagramSize = s
-	h.getCongestionControl().SetMaxDatagramSize(s)
-}
-
-func (h *sentPacketHandler) SetLastDatagramPadding(n protocol.ByteCount) {
-	h.lastDatagramPadding = n
+	if custom := h.custom.Load(); custom != nil {
+		custom.SetMaxDatagramSize(congestionExt.ByteCount(s))
+	} else {
+		h.congestion.SetMaxDatagramSize(s)
+	}
+	h.connStats.CongestionWindow.Store(uint64(h.congestionWindow()))
 }
 
 func (h *sentPacketHandler) isAmplificationLimited() bool {
@@ -1116,18 +1302,20 @@ func (h *sentPacketHandler) isAmplificationLimited() bool {
 	return h.bytesSent >= amplificationFactor*h.bytesReceived
 }
 
-func (h *sentPacketHandler) QueueProbePacket(encLevel protocol.EncryptionLevel) bool {
-	pnSpace := h.getPacketNumberSpace(encLevel)
-	pn, p := pnSpace.history.FirstOutstanding()
+func (h *sentPacketHandler) QueueProbePacket(space protocol.PacketNumberSpace) bool {
+	pn, p := h.hist.FirstOutstanding(space)
 	if p == nil {
 		return false
 	}
 	// TODO: don't declare the packet lost here.
 	// Keep track of acknowledged frames instead.
 	// Call DeclareLost before queueFramesForRetransmission, which clears the packet's frames.
-	pnSpace.history.DeclareLost(pn)
+	h.hist.DeclareLost(pn)
 	h.removeFromBytesInFlight(p)
 	h.queueFramesForRetransmission(p)
+	if p.EncryptionLevel == protocol.Encryption1RTT && h.ecnTracker != nil {
+		h.ecnTracker.LostPacket(pn)
+	}
 	return true
 }
 
@@ -1152,17 +1340,11 @@ func (h *sentPacketHandler) queueFramesForRetransmission(p *packet) {
 func (h *sentPacketHandler) ResetForRetry(now monotime.Time) {
 	h.bytesInFlight = 0
 	var firstPacketSendTime monotime.Time
-	for _, p := range h.initialPackets.history.Packets() {
-		if firstPacketSendTime.IsZero() {
+	// Only Initial and 0-RTT packets can have been sent before a Retry.
+	for _, p := range h.hist.Packets() {
+		if p.EncryptionLevel == protocol.EncryptionInitial && firstPacketSendTime.IsZero() {
 			firstPacketSendTime = p.SendTime
 		}
-		if p.IsAckEliciting() {
-			h.queueFramesForRetransmission(p)
-		}
-	}
-	// All application data packets sent at this point are 0-RTT packets.
-	// In the case of a Retry, we can assume that the server dropped all of them.
-	for _, p := range h.appDataPackets.history.Packets() {
 		if p.IsAckEliciting() {
 			h.queueFramesForRetransmission(p)
 		}
@@ -1176,63 +1358,71 @@ func (h *sentPacketHandler) ResetForRetry(now monotime.Time) {
 		if h.logger.Debug() {
 			h.logger.Debugf("\tupdated RTT: %s (σ: %s)", h.rttStats.SmoothedRTT(), h.rttStats.MeanDeviation())
 		}
-		if h.qlogger != nil {
-			h.qlogMetricsUpdated()
-		}
 	}
-	h.initialPackets = newPacketNumberSpace(h.initialPackets.pns.Peek(), false)
-	h.appDataPackets = newPacketNumberSpace(h.appDataPackets.pns.Peek(), true)
+	h.hist = *newSentPacketHistory()
+	if h.qlogger != nil {
+		h.qlogMetricsUpdated()
+	}
+	h.handshakePNs.Initial = h.handshakePNs.Initial[:0]
+	h.handshakePNs.Handshake = h.handshakePNs.Handshake[:0]
+	h.initialPackets = newPacketNumberSpace()
+	h.appDataPackets = newPacketNumberSpace()
 	oldAlarm := h.alarm
 	h.alarm = alarmTimer{}
 	if h.qlogger != nil {
 		h.qlogger.RecordEvent(qlog.PTOCountUpdated{PTOCount: 0})
 		if !oldAlarm.Time.IsZero() {
-			h.qlogger.RecordEvent(qlog.LossTimerUpdated{
-				Type: qlog.LossTimerUpdateTypeCancelled,
+			h.qlogger.RecordEvent(qlog.TimerUpdated{
+				Type: qlog.TimerEventTypeCancelled,
 			})
 		}
 	}
 	h.ptoCount = 0
 }
 
-func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSize protocol.ByteCount) {
+// MigratedPath resets the path state.
+// ECN is only used on the new path if it was enabled for the connection and enableECN is set.
+func (h *sentPacketHandler) MigratedPath(now monotime.Time, initialMaxDatagramSize protocol.ByteCount, enableECN bool) {
+	// Packets sent on the old path are expected to have arrived within 3 PTOs of the old path.
+	oldPathDrainTime := now.Add(3 * h.rttStats.PTO(true))
 	h.rttStats.ResetForPathMigration()
-	for pn, p := range h.appDataPackets.history.Packets() {
-		h.appDataPackets.history.DeclareLost(pn)
-		if !p.isPathProbePacket {
+	h.lastMetrics = qlog.MetricsUpdated{}
+	h.packetThresholdDisabled = false
+	h.timeThresholdEighths = defaultTimeThresholdEighths
+	h.minPNToRelaxReordering = protocol.InvalidPacketNumber
+	h.lostPackets.Reset()
+	h.appDataPackets.lossTime = 0
+	for pn, p := range h.hist.Packets() {
+		if p.EncryptionLevel.PacketNumberSpace() != protocol.PacketNumberSpaceAppData {
+			continue
+		}
+		h.hist.DeclareLost(pn)
+		if !p.IsPathProbePacket {
 			h.removeFromBytesInFlight(p)
 			if p.IsAckEliciting() {
 				h.queueFramesForRetransmission(p)
 			}
 		}
 	}
-	for pn := range h.appDataPackets.history.PathProbes() {
-		h.appDataPackets.history.RemovePathProbe(pn)
+	for pn := range h.hist.PathProbes() {
+		h.hist.RemovePathProbe(pn)
 	}
-	h.congestion = congestion.NewCubicSender(
-		congestion.DefaultClock{},
-		h.rttStats,
-		initialMaxDatagramSize,
-		true, // use Reno
-		h.qlogger,
-	)
+	h.custom.Store(nil)
+	h.maxDatagramSize = initialMaxDatagramSize
+	h.lastDatagramPadding = 0
+	h.congestion = congestion.NewRenoSender(h.rttStats, initialMaxDatagramSize, h.prague && enableECN, h.qlogger)
+	h.connStats.CongestionWindow.Store(uint64(h.congestionWindow()))
+	if h.ecnTracker != nil {
+		h.enableECN = enableECN
+		h.ecnTracker.MigratedPath(oldPathDrainTime)
+	}
+	h.qlogRecoveryParametersSet(true)
+	if h.qlogger != nil {
+		h.qlogMetricsUpdated()
+	}
 	h.setLossDetectionTimer(now)
 }
 
-func (h *sentPacketHandler) getCongestionControl() congestion.SendAlgorithmWithDebugInfos {
-	h.congestionMutex.RLock()
-	cc := h.congestion
-	h.congestionMutex.RUnlock()
-	return cc
-}
-
-func (h *sentPacketHandler) SetCongestionControl(cc congestionExt.CongestionControl) {
-	h.congestionMutex.Lock()
-	cc.SetRTTStatsProvider(h.rttStats)
-	if ccEx, isEx := cc.(congestionExt.CongestionControlEx); isEx {
-		h.congestion = &ccAdapterEx{ccEx}
-	} else {
-		h.congestion = &ccAdapter{cc}
-	}
-	h.congestionMutex.Unlock()
+func (h *sentPacketHandler) SetLastDatagramPadding(n protocol.ByteCount) {
+	h.lastDatagramPadding = n
 }

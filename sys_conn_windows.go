@@ -1,42 +1,9 @@
-//go:build windows
-
 package quic
 
-import (
-	"net/netip"
-	"syscall"
+import "github.com/apernet/quic-go/internal/udp"
 
-	"golang.org/x/sys/windows"
+// Windows socket options retained for callers using a custom PacketConn.
+const (
+	IP_DONTFRAGMENT = udp.IP_DONTFRAGMENT
+	IPV6_DONTFRAG   = udp.IPV6_DONTFRAG
 )
-
-func newConn(c OOBCapablePacketConn, supportsDF bool, _ bool) (*basicConn, error) {
-	return &basicConn{PacketConn: c, supportsDF: supportsDF}, nil
-}
-
-func inspectReadBuffer(c syscall.RawConn) (int, error) {
-	var size int
-	var serr error
-	if err := c.Control(func(fd uintptr) {
-		size, serr = windows.GetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_RCVBUF)
-	}); err != nil {
-		return 0, err
-	}
-	return size, serr
-}
-
-func inspectWriteBuffer(c syscall.RawConn) (int, error) {
-	var size int
-	var serr error
-	if err := c.Control(func(fd uintptr) {
-		size, serr = windows.GetsockoptInt(windows.Handle(fd), windows.SOL_SOCKET, windows.SO_SNDBUF)
-	}); err != nil {
-		return 0, err
-	}
-	return size, serr
-}
-
-type packetInfo struct {
-	addr netip.Addr
-}
-
-func (i *packetInfo) OOB() []byte { return nil }

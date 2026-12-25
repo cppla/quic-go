@@ -31,7 +31,7 @@ func TestReceiveStreamReliableResetCreditWakeup(t *testing.T) {
 			// Fix the window size so autotuning cannot hide a missing or duplicate credit return.
 			fc.connection.maxReceiveWindowSize = 100
 			// Keep the send side open. No stream completion will wake the sender.
-			str := newStream(t.Context(), id, sender, fc, true)
+			str := newStream(t.Context(), id, sender, fc)
 			now := monotime.Now()
 			reset := &wire.ResetStreamFrame{StreamID: id, ErrorCode: 17, FinalSize: tc.final, ReliableSize: tc.reliable}
 			require.NoError(t, str.handleResetStreamFrame(reset, now))
@@ -67,7 +67,7 @@ func TestReceiveStreamCancelReturnsCreditBeforeStopSending(t *testing.T) {
 	fc := newTestStreamFlowControllerWithWindows(id, 0, 100, 100)
 	// Fix the window size so autotuning cannot hide a missing or duplicate credit return.
 	fc.connection.maxReceiveWindowSize = 100
-	str := newStream(t.Context(), id, sender, fc, true)
+	str := newStream(t.Context(), id, sender, fc)
 	now := monotime.Now()
 	require.NoError(t, str.handleStreamFrame(&wire.StreamFrame{StreamID: id, Data: make([]byte, 100), Fin: true}, now))
 	sender.EXPECT().onHasStreamControlFrame(id, str).Do(func(protocol.StreamID, streamControlFrameGetter) {

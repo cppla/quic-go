@@ -22,7 +22,7 @@ func chromeTestParams() *TransportParameters {
 		InitialMaxStreamDataUni:        6291456,
 		MaxBidiStreamNum:               100,
 		MaxUniStreamNum:                103,
-		InitialSourceConnectionID:      protocol.ConnectionID{},
+		InitialSourceConnectionID:      protocol.ZeroLengthConnectionID,
 		MaxDatagramFrameSize:           65536,
 		ChromeFingerprint:              true,
 	}
@@ -238,10 +238,22 @@ func TestChromeTransportParametersRoundTrip(t *testing.T) {
 	require.Equal(t, p.MaxUniStreamNum, parsed.MaxUniStreamNum)
 	require.Equal(t, p.MaxDatagramFrameSize, parsed.MaxDatagramFrameSize)
 	require.Equal(t, p.InitialSourceConnectionID, parsed.InitialSourceConnectionID)
+	require.Equal(t, protocol.Version1, parsed.VersionInformation.ChosenVersion)
+	require.Contains(t, parsed.VersionInformation.AvailableVersions, protocol.Version1)
 
 	// The omitted parameters must come back as the protocol defaults.
 	require.Equal(t, protocol.DefaultAckDelayExponent, int(parsed.AckDelayExponent))
 	require.Equal(t, protocol.DefaultMaxAckDelay, parsed.MaxAckDelay)
 	require.Equal(t, uint64(protocol.DefaultActiveConnectionIDLimit), parsed.ActiveConnectionIDLimit)
 	require.False(t, parsed.DisableActiveMigration)
+}
+
+func TestChromeTransportParametersNegotiatedVersion(t *testing.T) {
+	p := chromeTestParams()
+	p.VersionInformation.ChosenVersion = protocol.Version2
+	var parsed TransportParameters
+	require.NoError(t, parsed.Unmarshal(p.Marshal(protocol.PerspectiveClient), protocol.PerspectiveClient))
+	require.Equal(t, protocol.Version2, parsed.VersionInformation.ChosenVersion)
+	require.Contains(t, parsed.VersionInformation.AvailableVersions, protocol.Version2)
+	require.NotContains(t, parsed.VersionInformation.AvailableVersions, protocol.Version1)
 }

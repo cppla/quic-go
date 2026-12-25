@@ -113,12 +113,20 @@ func utlsConfigFromStd(c *tls.Config) (*utls.Config, error) {
 			if cert == nil {
 				return &utls.Certificate{}, nil
 			}
+			var supported []utls.SignatureScheme
+			if cert.SupportedSignatureAlgorithms != nil {
+				supported = make([]utls.SignatureScheme, len(cert.SupportedSignatureAlgorithms))
+				for i, scheme := range cert.SupportedSignatureAlgorithms {
+					supported[i] = utls.SignatureScheme(scheme)
+				}
+			}
 			return &utls.Certificate{
-				Certificate:                 cert.Certificate,
-				PrivateKey:                  cert.PrivateKey,
-				OCSPStaple:                  cert.OCSPStaple,
-				SignedCertificateTimestamps: cert.SignedCertificateTimestamps,
-				Leaf:                        cert.Leaf,
+				SupportedSignatureAlgorithms: supported,
+				Certificate:                  cert.Certificate,
+				PrivateKey:                   cert.PrivateKey,
+				OCSPStaple:                   cert.OCSPStaple,
+				SignedCertificateTimestamps:  cert.SignedCertificateTimestamps,
+				Leaf:                         cert.Leaf,
 			}, nil
 		}
 	}

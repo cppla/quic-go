@@ -40,7 +40,6 @@ func TestConnectionCloseRetransmission(t *testing.T) {
 		settings := simnet.NodeBiDiLinkSettings{Latency: rtt / 2}
 		clientConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001}, settings)
 		serverConn := n.NewEndpoint(serverAddr, settings)
-		require.NoError(t, n.Start())
 		defer n.Close()
 
 		tr := &quic.Transport{Conn: serverConn}
@@ -103,13 +102,13 @@ func TestDrainServerAcceptQueue(t *testing.T) {
 	dialer := &quic.Transport{Conn: newUDPConnLocalhost(t)}
 	defer dialer.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), scaleDuration(time.Second))
 	defer cancel()
 	// fill up the accept queue
 	conns := make([]*quic.Conn, 0, protocol.MaxAcceptQueueSize)
-	for range protocol.MaxAcceptQueueSize {
+	for i := range protocol.MaxAcceptQueueSize {
 		conn, err := dialer.Dial(ctx, server.Addr(), getTLSClientConfig(), getQuicConfig(nil))
-		require.NoError(t, err)
+		require.NoError(t, err, "dial %d of %d", i+1, protocol.MaxAcceptQueueSize)
 		conns = append(conns, conn)
 	}
 	time.Sleep(scaleDuration(25 * time.Millisecond)) // wait for connections to be queued

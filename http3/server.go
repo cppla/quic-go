@@ -19,7 +19,6 @@ import (
 	"github.com/apernet/quic-go"
 	"github.com/apernet/quic-go/http3/qlog"
 	"github.com/apernet/quic-go/qlogwriter"
-	"github.com/apernet/quic-go/quicvarint"
 )
 
 // NextProtoH3 is the ALPN protocol negotiated during the TLS handshake, for QUIC v1 and v2.
@@ -183,12 +182,25 @@ type Server struct {
 
 	// StreamDispatcher, when set, is called after peeking the first HTTP/3 frame type
 	// on a bidirectional stream. If handled is true, the stream is handed over to the
-	// application and won't be processed by HTTP/3.
+	// application and won't be processed by HTTP/3. If RequireStreamCreditRelease
+	// is set, the application must release the credit for streams it handles.
+	// A dispatch error or an expired header deadline aborts the stream.
 	StreamDispatcher func(FrameType, *quic.Stream, error) (handled bool, err error)
+
+	// ManualHTTPStreamFlush lets a handler take over a stream before sending
+	// the response header. When set, the handler must explicitly flush the
+	// ResponseWriter before writing DATA to the stream.
+	ManualHTTPStreamFlush bool
+
+	// ReadHeaderTimeout limits the time to read each request's headers.
+	// Zero or negative values disable this timeout.
+	ReadHeaderTimeout time.Duration
 
 	// IdleTimeout specifies how long until idle clients connection should be
 	// closed. Idle refers only to the HTTP/3 layer, activity at the QUIC layer
-	// like PING frames are not considered.
+	// like PING frames are not considered. A pending StreamDispatcher
+	// decision counts as HTTP activity. An application-owned stream no
+	// longer keeps the HTTP connection active after the handoff.
 	// If zero or negative, there is no timeout.
 	IdleTimeout time.Duration
 
@@ -198,7 +210,7 @@ type Server struct {
 
 	Logger *slog.Logger
 
-	mutex     sync.RWMutex
+	mutex     sync.Mutex
 	listeners []listener
 
 	closed           bool
@@ -206,10 +218,10 @@ type Server struct {
 	closeCancel      context.CancelFunc // cancels the closeCtx
 	graceCtx         context.Context    // canceled when the server is closed or gracefully closed
 	graceCancel      context.CancelFunc // cancels the graceCtx
-	connCount        atomic.Int64
+	connCount        int
 	connHandlingDone chan struct{}
 
-	altSvcHeader string
+	altSvcHeader atomic.Pointer[string]
 }
 
 // ListenAndServe listens on the UDP address [Server.Addr] and calls [Server.Handler]
@@ -272,7 +284,11 @@ func (s *Server) init() {
 }
 
 func (s *Server) decreaseConnCount() {
-	if s.connCount.Add(-1) == 0 && s.graceCtx.Err() != nil {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	s.connCount--
+	if s.connCount == 0 && s.closed {
 		close(s.connHandlingDone)
 	}
 }
@@ -286,9 +302,8 @@ func (s *Server) ServeQUICConn(conn *quic.Conn) error {
 	}
 
 	s.init()
+	s.connCount++
 	s.mutex.Unlock()
-
-	s.connCount.Add(1)
 	defer s.decreaseConnCount()
 
 	return s.handleConn(conn)
@@ -314,14 +329,21 @@ func (s *Server) ServeListener(ln QUICListener) error {
 func (s *Server) serveListener(ln QUICListener) error {
 	for {
 		conn, err := ln.Accept(s.graceCtx)
-		// server closed
-		if errors.Is(err, quic.ErrServerClosed) || s.graceCtx.Err() != nil {
-			return http.ErrServerClosed
-		}
 		if err != nil {
+			// server closed
+			if errors.Is(err, quic.ErrServerClosed) || s.graceCtx.Err() != nil {
+				return http.ErrServerClosed
+			}
 			return err
 		}
-		s.connCount.Add(1)
+		s.mutex.Lock()
+		if s.closed {
+			s.mutex.Unlock()
+			conn.CloseWithError(quic.ApplicationErrorCode(ErrCodeNoError), "")
+			return http.ErrServerClosed
+		}
+		s.connCount++
+		s.mutex.Unlock()
 		go func() {
 			defer s.decreaseConnCount()
 			if err := s.handleConn(conn); err != nil {
@@ -394,7 +416,7 @@ func extractPort(addr string) (int, error) {
 func (s *Server) generateAltSvcHeader() {
 	if len(s.listeners) == 0 {
 		// Don't announce any ports since no one is listening for connections
-		s.altSvcHeader = ""
+		s.altSvcHeader.Store(nil)
 		return
 	}
 
@@ -410,23 +432,22 @@ func (s *Server) generateAltSvcHeader() {
 		// listener addresses since there's a reason it's specified.
 		addPort(s.Port)
 	} else {
-		// if we have some listeners assigned, try to find ports
-		// which we can announce, otherwise nothing should be announced
-		validPortsFound := false
-		for _, info := range s.listeners {
-			if info.port != 0 {
-				addPort(info.port)
-				validPortsFound = true
+		// Announce each listener port once, since multiple listeners can share a port.
+		// If no listener port is known, fall back to the port from Addr.
+		for i, info := range s.listeners {
+			if info.port == 0 || slices.ContainsFunc(s.listeners[:i], func(l listener) bool { return l.port == info.port }) {
+				continue
 			}
+			addPort(info.port)
 		}
-		if !validPortsFound {
+		if len(altSvc) == 0 {
 			if port, err := extractPort(s.Addr); err == nil {
 				addPort(port)
 			}
 		}
 	}
 
-	s.altSvcHeader = strings.Join(altSvc, ",")
+	s.altSvcHeader.Store(new(strings.Join(altSvc, ",")))
 }
 
 func (s *Server) addListener(l *QUICListener, createdLocally bool) error {
@@ -461,16 +482,16 @@ func (s *Server) removeListener(l *QUICListener) {
 }
 
 func (s *Server) NewRawServerConn(conn *quic.Conn) (*RawServerConn, error) {
-	hconn, _, _, err := s.newRawServerConn(conn)
+	hconn, _, err := s.newRawServerConn(conn)
 	if err != nil {
 		return nil, err
 	}
 	return hconn, nil
 }
 
-func (s *Server) newRawServerConn(conn *quic.Conn) (*RawServerConn, *quic.SendStream, qlogwriter.Recorder, error) {
+func (s *Server) newRawServerConn(conn *quic.Conn) (*RawServerConn, *quic.SendStream, error) {
 	var qlogger qlogwriter.Recorder
-	if qlogTrace := conn.QlogTrace(); qlogTrace != nil && qlogTrace.SupportsSchemas(qlog.EventSchema) {
+	if qlogTrace := conn.QlogTrace(); qlogTrace != nil {
 		qlogger = qlogTrace.AddProducer()
 	}
 	connCtx := conn.Context()
@@ -494,13 +515,16 @@ func (s *Server) newRawServerConn(conn *quic.Conn) (*RawServerConn, *quic.SendSt
 		s.maxHeaderBytes(),
 	)
 
+	hconn.readHeaderTimeout = s.ReadHeaderTimeout
+	hconn.manualHTTPStreamFlush = s.ManualHTTPStreamFlush
+
 	// open the control stream and send a SETTINGS frame, it's also used to send a GOAWAY frame later
 	// when the server is gracefully closed
 	ctrlStr, err := hconn.openControlStream(s.settings())
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("opening the control stream failed: %w", err)
+		return nil, nil, fmt.Errorf("opening the control stream failed: %w", err)
 	}
-	return hconn, ctrlStr, qlogger, nil
+	return hconn, ctrlStr, nil
 }
 
 func (s *Server) settings() *settings {
@@ -515,7 +539,14 @@ func (s *Server) settings() *settings {
 // handleConn handles the HTTP/3 exchange on a QUIC connection.
 // It blocks until all HTTP handlers for all streams have returned.
 func (s *Server) handleConn(conn *quic.Conn) error {
-	hconn, ctrlStr, qlogger, err := s.newRawServerConn(conn)
+	// The GOAWAY frame is recorded here, not by rawConn, so handleConn holds its own producer.
+	var qlogger qlogwriter.Recorder
+	if qlogTrace := conn.QlogTrace(); qlogTrace != nil {
+		if qlogger = qlogTrace.AddProducer(); qlogger != nil {
+			defer qlogger.Close()
+		}
+	}
+	hconn, ctrlStr, err := s.newRawServerConn(conn)
 	if err != nil {
 		return err
 	}
@@ -572,6 +603,7 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameCreated{
 					StreamID: ctrlStr.StreamID(),
+					Raw:      qlog.RawInfo{Length: qlog.OmitLength, PayloadLength: qlog.OmitLength},
 					Frame:    qlog.Frame{Frame: qlog.GoAwayFrame{StreamID: nextStreamID}},
 				})
 			}
@@ -585,6 +617,7 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 			continue
 		}
 		if inGracefulShutdown {
+			str.ReleaseStreamCredit()
 			str.CancelRead(quic.StreamErrorCode(ErrCodeRequestRejected))
 			str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestRejected))
 			continue
@@ -594,21 +627,7 @@ func (s *Server) handleConn(conn *quic.Conn) error {
 		wg.Go(func() {
 			// HandleRequestStream will return once the request has been handled,
 			// or the underlying connection is closed.
-			if s.StreamDispatcher == nil {
-				hconn.HandleRequestStream(str)
-				return
-			}
-			frameType, err := quicvarint.Peek(str)
-			handled, dispatchErr := s.StreamDispatcher(FrameType(frameType), str, err)
-			if dispatchErr != nil {
-				str.CancelRead(quic.StreamErrorCode(ErrCodeRequestIncomplete))
-				str.CancelWrite(quic.StreamErrorCode(ErrCodeRequestIncomplete))
-				return
-			}
-			if handled {
-				return
-			}
-			hconn.HandleRequestStream(str)
+			hconn.serveRequestStream(str, s.StreamDispatcher)
 		})
 	}
 	wg.Wait()
@@ -628,11 +647,10 @@ func (s *Server) maxHeaderBytes() int {
 // It is the caller's responsibility to close any connection passed to [Server.ServeQUICConn].
 func (s *Server) Close() error {
 	s.mutex.Lock()
-	defer s.mutex.Unlock()
-
 	s.closed = true
 	// server is never used
 	if s.closeCtx == nil {
+		s.mutex.Unlock()
 		return nil
 	}
 	s.closeCancel()
@@ -645,7 +663,10 @@ func (s *Server) Close() error {
 			}
 		}
 	}
-	if s.connCount.Load() == 0 {
+	connCount := s.connCount
+	// Don't hold the mutex while waiting: handlers might call SetQUICHeaders.
+	s.mutex.Unlock()
+	if connCount == 0 {
 		return err
 	}
 	// wait for all connections to be closed
@@ -676,12 +697,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			}
 		}
 	}
+	connCount := s.connCount
 	s.mutex.Unlock()
 	if len(closeErrs) > 0 {
 		return errors.Join(closeErrs...)
 	}
 
-	if s.connCount.Load() == 0 {
+	if connCount == 0 {
 		return s.Close()
 	}
 	select {
@@ -713,14 +735,12 @@ var ErrNoAltSvcPort = errors.New("no port can be announced, specify it explicitl
 //
 //	Alt-Svc: h3=":443"; ma=2592000
 func (s *Server) SetQUICHeaders(hdr http.Header) error {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
-
-	if s.altSvcHeader == "" {
+	altSvc := s.altSvcHeader.Load()
+	if altSvc == nil || *altSvc == "" {
 		return ErrNoAltSvcPort
 	}
 	// use the map directly to avoid constant canonicalization since the key is already canonicalized
-	hdr["Alt-Svc"] = append(hdr["Alt-Svc"], s.altSvcHeader)
+	hdr["Alt-Svc"] = append(hdr["Alt-Svc"], *altSvc)
 	return nil
 }
 

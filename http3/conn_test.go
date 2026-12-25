@@ -22,7 +22,7 @@ func TestConnReceiveSettings(t *testing.T) {
 	var eventRecorder events.Recorder
 	clientConn, serverConn := newConnPair(t, withServerRecorder(&eventRecorder))
 
-	conn := newRawConn(serverConn, false, nil, nopControlStrHandler, &eventRecorder, nil)
+	conn := newRawConn(serverConn, false, 0, nil, nopControlStrHandler, &eventRecorder, nil)
 	b := quicvarint.Append(nil, streamTypeControlStream)
 	sf := &settingsFrame{
 		MaxFieldSectionSize: 1234,
@@ -65,14 +65,24 @@ func TestConnReceiveSettings(t *testing.T) {
 				Frame: qlog.Frame{
 					Frame: qlog.SettingsFrame{
 						MaxFieldSectionSize: 1234,
-						Datagram:            new(true),
-						ExtendedConnect:     new(true),
+						Datagram:            1,
+						ExtendedConnect:     1,
 						Other:               map[uint64]uint64{1337: 42},
 					},
 				},
 			},
 		},
 		filterQlogEventsForFrame(eventRecorder.Events(qlog.FrameParsed{}), qlog.SettingsFrame{}),
+	)
+	require.Equal(t,
+		[]qlogwriter.Event{
+			qlog.StreamTypeSet{
+				Initiator:  qlog.InitiatorRemote,
+				StreamID:   controlStr.StreamID(),
+				StreamType: qlog.StreamTypeControl,
+			},
+		},
+		eventRecorder.Events(qlog.StreamTypeSet{}),
 	)
 }
 
@@ -91,7 +101,7 @@ func TestConnRejectDuplicateStreams(t *testing.T) {
 func testConnRejectDuplicateStreams(t *testing.T, typ uint64) {
 	clientConn, serverConn := newConnPair(t)
 
-	conn := newRawConn(serverConn, false, nil, nopControlStrHandler, nil, nil)
+	conn := newRawConn(serverConn, false, 0, nil, nopControlStrHandler, nil, nil)
 	b := quicvarint.Append(nil, typ)
 	if typ == streamTypeControlStream {
 		b = (&settingsFrame{}).Append(b)
@@ -142,7 +152,7 @@ func testConnRejectDuplicateStreams(t *testing.T, typ uint64) {
 func TestConnResetUnknownUniStream(t *testing.T) {
 	clientConn, serverConn := newConnPair(t)
 
-	conn := newRawConn(serverConn, false, nil, nopControlStrHandler, nil, nil)
+	conn := newRawConn(serverConn, false, 0, nil, nopControlStrHandler, nil, nil)
 	buf := bytes.NewBuffer(quicvarint.Append(nil, 0x1337))
 	str, err := clientConn.OpenUniStream()
 	require.NoError(t, err)
@@ -171,12 +181,12 @@ func TestConnControlStreamFailures(t *testing.T) {
 	t.Run("missing SETTINGS", func(t *testing.T) {
 		testConnControlStreamFailures(t, (&dataFrame{}).Append(nil), nil, ErrCodeMissingSettings)
 	})
-	t.Run("frame error", func(t *testing.T) {
+	t.Run("settings error", func(t *testing.T) {
 		testConnControlStreamFailures(t,
 			// 1337 is invalid value for the Extended CONNECT setting
 			(&settingsFrame{Other: map[uint64]uint64{settingExtendedConnect: 1337}}).Append(nil),
 			nil,
-			ErrCodeFrameError,
+			ErrCodeSettingsError,
 		)
 	})
 	t.Run("control stream closed before SETTINGS", func(t *testing.T) {
@@ -194,7 +204,7 @@ func TestConnControlStreamFailures(t *testing.T) {
 func testConnControlStreamFailures(t *testing.T, data []byte, readErr error, expectedErr ErrCode) {
 	clientConn, serverConn := newConnPair(t)
 
-	conn := newRawConn(clientConn, false, nil, nopControlStrHandler, nil, nil)
+	conn := newRawConn(clientConn, false, 0, nil, nopControlStrHandler, nil, nil)
 	controlStr, err := serverConn.OpenUniStream()
 	require.NoError(t, err)
 	_, err = controlStr.Write(quicvarint.Append(nil, streamTypeControlStream))
@@ -245,7 +255,7 @@ func TestConnControlStreamHandler(t *testing.T) {
 	localConn, peerConn := newConnPair(t)
 
 	handlerCalled := make(chan struct{})
-	conn := newRawConn(localConn, false, nil, func(*quic.ReceiveStream, *frameParser) { close(handlerCalled) }, nil, nil)
+	conn := newRawConn(localConn, false, 0, nil, func(*quic.ReceiveStream, *frameParser) { close(handlerCalled) }, nil, nil)
 
 	b := quicvarint.Append(nil, streamTypeControlStream)
 	b = (&settingsFrame{}).Append(b)
@@ -285,7 +295,7 @@ func TestConnRejectPushStream(t *testing.T) {
 func testConnRejectPushStream(t *testing.T, isServer bool, expectedErr ErrCode) {
 	localConn, peerConn := newConnPair(t)
 
-	conn := newRawConn(localConn, false, nil, nopControlStrHandler, nil, nil)
+	conn := newRawConn(localConn, false, 0, nil, nopControlStrHandler, nil, nil)
 	buf := bytes.NewBuffer(quicvarint.Append(nil, streamTypePushStream))
 	str, err := peerConn.OpenUniStream()
 	require.NoError(t, err)
@@ -321,7 +331,7 @@ func testConnRejectPushStream(t *testing.T, isServer bool, expectedErr ErrCode) 
 func TestConnInconsistentDatagramSupport(t *testing.T) {
 	clientConn, serverConn := newConnPair(t)
 
-	conn := newRawConn(clientConn, true, nil, nopControlStrHandler, nil, nil)
+	conn := newRawConn(clientConn, true, 0, nil, nopControlStrHandler, nil, nil)
 	b := quicvarint.Append(nil, streamTypeControlStream)
 	b = (&settingsFrame{Datagram: true}).Append(b)
 	controlStr, err := serverConn.OpenUniStream()
@@ -354,7 +364,7 @@ func TestConnSendAndReceiveDatagram(t *testing.T) {
 	var eventRecorder events.Recorder
 	clientConn, serverConn := newConnPair(t, withDatagrams(), withClientRecorder(&eventRecorder))
 
-	conn := newRawConn(clientConn, true, nil, nopControlStrHandler, &eventRecorder, nil)
+	conn := newRawConn(clientConn, true, 0, nil, nopControlStrHandler, &eventRecorder, nil)
 	b := quicvarint.Append(nil, streamTypeControlStream)
 	b = (&settingsFrame{Datagram: true}).Append(b)
 	controlStr, err := serverConn.OpenUniStream()
@@ -446,7 +456,7 @@ func TestConnDatagramFailures(t *testing.T) {
 func testConnDatagramFailures(t *testing.T, datagram []byte) {
 	localConn, peerConn := newConnPair(t, withDatagrams())
 
-	conn := newRawConn(localConn, true, nil, nopControlStrHandler, nil, nil)
+	conn := newRawConn(localConn, true, 0, nil, nopControlStrHandler, nil, nil)
 
 	b := quicvarint.Append(nil, streamTypeControlStream)
 	b = (&settingsFrame{Datagram: true}).Append(b)
@@ -490,7 +500,7 @@ func TestConnDatagramReceiveAfterConnectionClose(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			client, _ := newConnPair(t, withDatagrams())
-			conn := newRawConn(client, true, func() {}, nopControlStrHandler, nil, nil)
+			conn := newRawConn(client, true, 4096, func() {}, nopControlStrHandler, nil, nil)
 			str, err := client.OpenStream()
 			require.NoError(t, err)
 			stream := conn.TrackStream(str)
@@ -517,4 +527,42 @@ func TestConnDatagramReceiveAfterConnectionClose(t *testing.T) {
 			require.ErrorIs(t, err, cause)
 		})
 	}
+}
+
+type closeTrackingRecorder struct {
+	events.Recorder
+	closed chan struct{}
+}
+
+var _ qlogwriter.Recorder = &closeTrackingRecorder{}
+
+func (r *closeTrackingRecorder) RecordEvent(ev qlogwriter.Event) {
+	select {
+	case <-r.closed:
+		panic("RecordEvent called after Close")
+	default:
+	}
+	r.Recorder.RecordEvent(ev)
+}
+
+func (r *closeTrackingRecorder) Close() error {
+	close(r.closed)
+	return nil
+}
+
+func TestConnQlogProducerAfterClose(t *testing.T) {
+	_, serverConn := newConnPair(t)
+	rec := &closeTrackingRecorder{closed: make(chan struct{})}
+	conn := newRawConn(serverConn, false, 0, nil, nopControlStrHandler, rec, nil)
+
+	serverConn.CloseWithError(0, "")
+	select {
+	case <-rec.closed:
+	case <-time.After(time.Second):
+		t.Fatal("timeout")
+	}
+
+	// closeTrackingRecorder panics if closed twice
+	_, err := conn.openControlStream(&settingsFrame{})
+	require.Error(t, err)
 }

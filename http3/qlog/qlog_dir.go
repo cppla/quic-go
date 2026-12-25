@@ -8,8 +8,10 @@ import (
 	"github.com/apernet/quic-go/qlogwriter"
 )
 
-const EventSchema = "urn:ietf:params:qlog:events:http3-12"
-
+// DefaultConnectionTracer writes QUIC and HTTP/3 events to QLOGDIR.
+//
+// Deprecated: use [qlog.DefaultConnectionTracer]. Importing this package
+// automatically registers the HTTP/3 schema.
 func DefaultConnectionTracer(ctx context.Context, isClient bool, connID quic.ConnectionID) qlogwriter.Trace {
-	return qlog.DefaultConnectionTracerWithSchemas(ctx, isClient, connID, []string{qlog.EventSchema, EventSchema})
+	return qlog.DefaultConnectionTracer(ctx, isClient, connID)
 }

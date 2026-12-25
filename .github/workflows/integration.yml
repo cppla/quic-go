@@ -44,6 +44,16 @@ jobs:
         if: ${{ matrix.race }}
         run: echo "RACEFLAG= -race" >> $GITHUB_ENV
       - run: go version
+      - name: Check interoperability with official QUIC
+        if: ${{ matrix.os == 'ubuntu' }}
+        working-directory: benchmarks/compare
+        run: |
+          go mod tidy -diff
+          go test -mod=readonly ${{ env.RACEFLAG }} -timeout 2m -shuffle=on ./...
+      - name: Smoke test the benchmark server and clients
+        if: ${{ matrix.os == 'ubuntu' && !matrix.race }}
+        working-directory: benchmarks/compare
+        run: go test -mod=readonly -run '^$' -bench '^BenchmarkCompare$' -benchtime=1x -timeout 2m .
       - name: Run tools tests
         run: go test ${{ env.RACEFLAG }} -v -timeout 30s -shuffle=on ./integrationtests/tools/... 2>&1 | go-junit-report -set-exit-code -iocopy -out report_tools.xml
       - name: Run version negotiation tests

@@ -18,22 +18,15 @@ func TestStreamReadResumesTrailerAfterDeadline(t *testing.T) {
 	client, server := newStreamPair(t)
 	wire := newStateTrackingStream(t.Context(), client, &mockStreamClearer{}, nil)
 	var rec events.Recorder
-	var got http.Header
-	decoder := qpack.NewDecoder()
-	interrupt := false
-	str := newStream(wire, nil, nil, func(r io.Reader, f *headersFrame) error {
-		if interrupt {
-			// Expire the real read deadline one byte into the next chunk of
-			// the QPACK block, after the complete HEADERS frame header.
-			r = &expireAfterFrameType{datagramStream: wire}
-			interrupt = false
-		}
-		h, err := decodeTrailers(r, f, 4096, decoder, &rec, client.StreamID())
-		if err == nil {
-			got = h
-		}
-		return err
-	}, &rec)
+	interrupt := &expireAfterFrameType{datagramStream: wire}
+	str := newReadTestStream(t, wire)
+	str.conn.decoder = qpack.NewDecoder()
+	str.conn.maxFieldSectionSize = 4096
+	str.conn.qloggerProducers = 1
+	str.qlogger = &rec
+	// Read the complete two-byte HEADERS prefix, then expire the deadline
+	// immediately after one byte of the payload.
+	str.frameParser.r = io.MultiReader(io.LimitReader(wire, 2), interrupt)
 
 	want := http.Header{"X-Result": {"ok", "done"}}
 	var buf bytes.Buffer
@@ -47,13 +40,13 @@ func TestStreamReadResumesTrailerAfterDeadline(t *testing.T) {
 	b := make([]byte, 8)
 	for range 2 {
 		require.NoError(t, str.SetReadDeadline(time.Now().Add(scaleDuration(3*time.Second))))
-		interrupt = true
+		interrupt.triggered = false
 		for range 2 { // Retrying an expired deadline must preserve the prefix.
 			n, err := str.Read(b)
 			require.Zero(t, n)
 			require.ErrorIs(t, err, os.ErrDeadlineExceeded)
 			require.False(t, str.parsedTrailer)
-			require.Nil(t, got)
+			require.Nil(t, str.receivedTrailer())
 			require.Empty(t, rec.Events(qlog.FrameParsed{}))
 		}
 	}
@@ -61,17 +54,16 @@ func TestStreamReadResumesTrailerAfterDeadline(t *testing.T) {
 	body, err := io.ReadAll(str)
 	require.NoError(t, err)
 	require.Empty(t, body)
-	require.Equal(t, want, got)
+	require.Equal(t, want, str.receivedTrailer())
 	require.Len(t, rec.Events(qlog.FrameParsed{}), 1)
 }
 
 func TestStreamReadTruncatedTrailer(t *testing.T) {
 	client, server := newStreamPair(t)
 	wire := newStateTrackingStream(t.Context(), client, &mockStreamClearer{}, nil)
-	str := newStream(wire, nil, nil, func(r io.Reader, f *headersFrame) error {
-		_, err := decodeTrailers(r, f, 4096, qpack.NewDecoder(), nil, client.StreamID())
-		return err
-	}, nil)
+	str := newReadTestStream(t, wire)
+	str.conn.decoder = qpack.NewDecoder()
+	str.conn.maxFieldSectionSize = 4096
 	require.NoError(t, str.SetReadDeadline(time.Now().Add(scaleDuration(3*time.Second))))
 	_, err := server.Write((&headersFrame{Length: 9}).Append(nil))
 	require.NoError(t, err)

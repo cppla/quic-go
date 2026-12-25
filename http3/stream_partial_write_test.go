@@ -112,7 +112,7 @@ func TestResponseWriterPartialDATAWrite(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := &partialDataStream{failAt: tc.call, written: tc.written, err: tc.err}
 			s := &Stream{datagramStream: raw}
-			w := newResponseWriter(s, nil, false, nil)
+			w := newResponseWriter(s, nil, "GET", nil)
 			w.WriteHeader(200)
 			w.headerWritten = true
 			w.smallResponseBuf = []byte(tc.buffered)
@@ -142,7 +142,7 @@ func TestResponseWriterPartialDATAWrite(t *testing.T) {
 
 func TestResponseWriterRetryBeforeDATAHeader(t *testing.T) {
 	raw := &partialDataStream{failAt: 1, err: os.ErrDeadlineExceeded}
-	w := newResponseWriter(&Stream{datagramStream: raw}, nil, false, nil)
+	w := newResponseWriter(&Stream{datagramStream: raw}, nil, "GET", nil)
 	w.Header().Set("Content-Length", "3")
 	w.WriteHeader(200)
 	w.headerWritten = true

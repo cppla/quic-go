@@ -37,13 +37,13 @@ func newLate0RTTConn(t *testing.T, afterRejection func(*Conn)) *Conn {
 	fc := newConnectionFlowController(64, 64, nil, nil, nil)
 	c := &Conn{
 		ctx: t.Context(), handshakeCompleteChan: make(chan struct{}),
-		connFlowController: fc, framer: newFramer(fc),
+		connFlowController: fc, framer: newTestFramerWithFlowController(fc),
 	}
 	sender := &late0RTTSender{streamSender: c}
-	c.streamsMap = newStreamsMap(t.Context(), sender, c.queueControlFrame,
+	c.streamsMap = newStreamsMap(t.Context(), sender, c.updateStreamsBlocked, c.queueMaxStreams,
 		func(id protocol.StreamID) *streamFlowController {
 			return newStreamFlowController(id, fc, 64, 64, 64, nil, nil)
-		}, 1, 1, protocol.PerspectiveClient)
+		}, 1, 1, false, protocol.PerspectiveClient)
 	t.Cleanup(func() { c.streamsMap.CloseWithError(context.Canceled) })
 	allowStreams := func() {
 		fc.UpdateSendWindow(64)
@@ -100,7 +100,7 @@ func TestFramerLate0RTTStreamData(t *testing.T) {
 			}
 			require.Equal(t, old.StreamID(), fresh.StreamID())
 
-			controls, data, _ := c.framer.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+			controls, data, _ := c.framer.appendTestPacket(1200, monotime.Now(), protocol.Version1)
 			require.Empty(t, controls)
 			require.Len(t, data, 1)
 			require.Equal(t, fresh.StreamID(), data[0].Frame.StreamID)
@@ -151,7 +151,7 @@ func TestFramerLate0RTTControlFrames(t *testing.T) {
 			default:
 				t.Fatal("expected 0-RTT rejection before the old callback")
 			}
-			controls, data, _ := c.framer.Append(nil, nil, 1200, monotime.Now(), protocol.Version1)
+			controls, data, _ := c.framer.appendTestPacket(1200, monotime.Now(), protocol.Version1)
 			require.Empty(t, data)
 			if want == nil {
 				require.Empty(t, controls)

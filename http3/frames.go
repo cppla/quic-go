@@ -20,6 +20,9 @@ type frame any
 
 var errPriorityUpdateForPush = errors.New("http3: PRIORITY_UPDATE frame for push")
 
+// Errors in the payload of a SETTINGS frame wrap errSettings and close the connection with H3_SETTINGS_ERROR.
+var errSettings = errors.New("http3: SETTINGS error")
+
 // The maximum length of an encoded HTTP/3 frame header is 16:
 // The frame has a type and length field, both QUIC varints (maximum 8 bytes in length)
 const frameHeaderLen = 16
@@ -37,23 +40,20 @@ func (r *countingByteReader) ReadByte() (byte, error) {
 	return b, err
 }
 
-func (r *countingByteReader) Read(b []byte) (int, error) {
-	n, err := r.Reader.Read(b)
-	r.NumRead += n
-	return n, err
-}
-
 func (r *countingByteReader) Reset() {
 	r.NumRead = 0
 }
 
 type frameParser struct {
-	r             io.Reader
-	streamID      quic.StreamID
-	closeConn     func(quic.ApplicationErrorCode, string) error
-	header        [frameHeaderLen]byte
-	headerRead    int
-	skipRemaining int64
+	r         io.Reader
+	streamID  quic.StreamID
+	closeConn func(quic.ApplicationErrorCode, string) error
+
+	header     [frameHeaderLen]byte
+	headerRead int
+	skipping   bool   // resume skipping an extension if a read deadline interrupted its payload
+	remaining  uint64 // payload bytes of the current frame that weren't read yet
+	isData     bool   // whether the current frame is a DATA frame
 }
 
 // readHeader fetches the first two bytes together. DATA, HEADERS and
@@ -110,29 +110,57 @@ func (p *frameParser) completeHeader(have int) (typ, length uint64, headerLen in
 	return typ, length, headerLen, nil
 }
 
-func (p *frameParser) payloadReader(headerLen int) *countingByteReader {
-	return &countingByteReader{Reader: quicvarint.NewReader(p.r), NumRead: headerLen}
+// Read reads the payload of the current frame.
+// It returns io.EOF at the end of the payload, and io.ErrUnexpectedEOF if the stream ends before.
+func (p *frameParser) Read(b []byte) (int, error) {
+	if p.remaining == 0 {
+		return 0, io.EOF
+	}
+	n, err := p.r.Read(b[:min(uint64(len(b)), p.remaining)])
+	p.remaining -= uint64(n)
+	if errors.Is(err, io.EOF) && p.remaining > 0 {
+		return n, p.truncated()
+	}
+	return n, err
+}
+
+// HasMoreData reports whether the payload of the current DATA frame wasn't read completely.
+func (p *frameParser) HasMoreData() bool {
+	return p.isData && p.remaining > 0
+}
+
+// truncated closes the connection: when a stream terminates cleanly inside a frame,
+// the receiver must close the connection with H3_FRAME_ERROR (RFC 9114, Section 7.1).
+func (p *frameParser) truncated() error {
+	p.closeConn(quic.ApplicationErrorCode(ErrCodeFrameError), "")
+	return io.ErrUnexpectedEOF
 }
 
 func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
+	p.isData = false
 	for {
-		if p.skipRemaining > 0 {
-			n, err := io.CopyN(io.Discard, p.r, p.skipRemaining)
-			p.skipRemaining -= n
-			if err != nil {
+		if p.skipping {
+			if _, err := io.CopyN(io.Discard, p, int64(p.remaining)); err != nil {
 				return nil, err
 			}
+			p.skipping = false
 		}
 		t, l, headerLen, err := p.readHeader()
-		if err == io.ErrUnexpectedEOF {
-			return nil, io.EOF
-		}
 		if err != nil {
+			if p.headerRead > 0 && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+				return nil, p.truncated()
+			}
 			return nil, err
 		}
+		p.remaining = l
 
+		// We don't support server push, so we skip CANCEL_PUSH, PUSH_PROMISE and MAX_PUSH_ID frames,
+		// the same way we skip unknown frame types.
+		// In some cases, RFC 9114 requires these frames to be treated as a connection error.
+		// We deliberately don't implement these checks, since they'd only catch a misbehaving peer.
 		switch t {
 		case 0x0: // DATA
+			p.isData = true
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
@@ -150,12 +178,19 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 				headerLen: headerLen,
 			}, nil
 		case 0x4: // SETTINGS
-			return parseSettingsFrame(p.payloadReader(headerLen), l, p.streamID, qlogger)
+			f, err := parseSettingsFrame(p, l, headerLen, p.streamID, qlogger)
+			if err != nil {
+				if errors.Is(err, errSettings) {
+					p.closeConn(quic.ApplicationErrorCode(ErrCodeSettingsError), "")
+				}
+				return nil, err
+			}
+			return f, nil
 		case 0x3: // unsupported: CANCEL_PUSH
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen + int(l), PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.CancelPushFrame{}},
 				})
 			}
@@ -163,21 +198,21 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen + int(l), PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.PushPromiseFrame{}},
 				})
 			}
 		case 0x7: // GOAWAY
-			return parseGoAwayFrame(p.payloadReader(headerLen), l, p.streamID, qlogger)
+			return parseGoAwayFrame(p, l, headerLen, p.streamID, qlogger)
 		case 0xf0700: // PRIORITY_UPDATE for a request stream
-			return parsePriorityUpdateFrame(p.payloadReader(headerLen), l, p.streamID, qlogger)
+			return parsePriorityUpdateFrame(p, l, headerLen, p.streamID, qlogger)
 		case 0xf0701: // PRIORITY_UPDATE for a push stream
 			return nil, errPriorityUpdateForPush
 		case 0xd: // unsupported: MAX_PUSH_ID
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen + int(l), PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.MaxPushIDFrame{}},
 				})
 			}
@@ -196,15 +231,13 @@ func (p *frameParser) ParseNext(qlogger qlogwriter.Recorder) (frame, error) {
 			if qlogger != nil {
 				qlogger.RecordEvent(qlog.FrameParsed{
 					StreamID: p.streamID,
-					Raw:      qlog.RawInfo{Length: headerLen, PayloadLength: int(l)},
+					Raw:      qlog.RawInfo{Length: headerLen + int(l), PayloadLength: int(l)},
 					Frame:    qlog.Frame{Frame: qlog.UnknownFrame{Type: t}},
 				})
 			}
 		}
 
-		// A timeout while discarding an extension must not turn its
-		// remaining payload into the next frame header.
-		p.skipRemaining = int64(l)
+		p.skipping = true
 	}
 }
 
@@ -218,9 +251,9 @@ func (f *dataFrame) Append(b []byte) []byte {
 }
 
 type headersFrame struct {
+	interrupted *interruptedTrailer
 	Length      uint64
-	headerLen   int                 // number of bytes read for type and length field
-	interrupted *interruptedTrailer // non-nil only after a trailer read error
+	headerLen   int // number of bytes read for type and length field
 }
 
 func (f *headersFrame) Append(b []byte) []byte {
@@ -237,6 +270,12 @@ const (
 	settingDatagram = 0x33
 )
 
+// isReservedSetting reports whether id is an HTTP/2 setting without an HTTP/3 equivalent.
+// These settings must not be sent, and receiving one is a connection error (RFC 9114, Section 7.2.4.1).
+func isReservedSetting(id uint64) bool {
+	return id >= 0x2 && id <= 0x5
+}
+
 type settingsFrame struct {
 	MaxFieldSectionSize int64 // SETTINGS_MAX_FIELD_SECTION_SIZE, -1 if not set
 
@@ -247,66 +286,59 @@ type settingsFrame struct {
 
 const maxSettingsFrameSize = 8 << 10
 
-func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID, qlogger qlogwriter.Recorder) (*settingsFrame, error) {
+func parseSettingsFrame(r io.Reader, l uint64, headerLen int, streamID quic.StreamID, qlogger qlogwriter.Recorder) (*settingsFrame, error) {
 	if l > maxSettingsFrameSize {
 		return nil, fmt.Errorf("unexpected size for SETTINGS frame: %d", l)
 	}
 	buf := make([]byte, l)
 	if _, err := io.ReadFull(r, buf); err != nil {
-		if err == io.ErrUnexpectedEOF {
-			return nil, io.EOF
-		}
 		return nil, err
 	}
 	frame := &settingsFrame{MaxFieldSectionSize: -1}
 	b := bytes.NewReader(buf)
-	settingsFrame := qlog.SettingsFrame{MaxFieldSectionSize: -1}
-	var readMaxFieldSectionSize, readDatagram, readExtendedConnect bool
+
+	datagram := int64(-1)
+	extendedConnect := int64(-1)
 	for b.Len() > 0 {
 		id, err := quicvarint.Read(b)
-		if err != nil { // should not happen. We allocated the whole frame already.
-			return nil, err
+		if err != nil {
+			return nil, errors.New("SETTINGS frame: inconsistent length")
 		}
 		val, err := quicvarint.Read(b)
-		if err != nil { // should not happen. We allocated the whole frame already.
-			return nil, err
+		if err != nil {
+			return nil, errors.New("SETTINGS frame: inconsistent length")
 		}
 
 		switch id {
 		case settingMaxFieldSectionSize:
-			if readMaxFieldSectionSize {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+			if frame.MaxFieldSectionSize >= 0 {
+				return nil, fmt.Errorf("%w: duplicate setting: %d", errSettings, id)
 			}
-			readMaxFieldSectionSize = true
 			frame.MaxFieldSectionSize = int64(val)
-			settingsFrame.MaxFieldSectionSize = int64(val)
 		case settingExtendedConnect:
-			if readExtendedConnect {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+			if extendedConnect >= 0 {
+				return nil, fmt.Errorf("%w: duplicate setting: %d", errSettings, id)
 			}
-			readExtendedConnect = true
 			if val != 0 && val != 1 {
-				return nil, fmt.Errorf("invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", val)
+				return nil, fmt.Errorf("%w: invalid value for SETTINGS_ENABLE_CONNECT_PROTOCOL: %d", errSettings, val)
 			}
+			extendedConnect = int64(val)
 			frame.ExtendedConnect = val == 1
-			if qlogger != nil {
-				settingsFrame.ExtendedConnect = new(frame.ExtendedConnect)
-			}
 		case settingDatagram:
-			if readDatagram {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+			if datagram >= 0 {
+				return nil, fmt.Errorf("%w: duplicate setting: %d", errSettings, id)
 			}
-			readDatagram = true
 			if val != 0 && val != 1 {
-				return nil, fmt.Errorf("invalid value for SETTINGS_H3_DATAGRAM: %d", val)
+				return nil, fmt.Errorf("%w: invalid value for SETTINGS_H3_DATAGRAM: %d", errSettings, val)
 			}
+			datagram = int64(val)
 			frame.Datagram = val == 1
-			if qlogger != nil {
-				settingsFrame.Datagram = new(frame.Datagram)
-			}
 		default:
+			if isReservedSetting(id) {
+				return nil, fmt.Errorf("%w: reserved setting: %#x", errSettings, id)
+			}
 			if _, ok := frame.Other[id]; ok {
-				return nil, fmt.Errorf("duplicate setting: %d", id)
+				return nil, fmt.Errorf("%w: duplicate setting: %d", errSettings, id)
 			}
 			if frame.Other == nil {
 				frame.Other = make(map[uint64]uint64)
@@ -315,15 +347,18 @@ func parseSettingsFrame(r *countingByteReader, l uint64, streamID quic.StreamID,
 		}
 	}
 	if qlogger != nil {
-		settingsFrame.Other = maps.Clone(frame.Other)
-
 		qlogger.RecordEvent(qlog.FrameParsed{
 			StreamID: streamID,
 			Raw: qlog.RawInfo{
-				Length:        r.NumRead,
+				Length:        headerLen + int(l),
 				PayloadLength: int(l),
 			},
-			Frame: qlog.Frame{Frame: settingsFrame},
+			Frame: qlog.Frame{Frame: qlog.SettingsFrame{
+				MaxFieldSectionSize: frame.MaxFieldSectionSize,
+				Datagram:            datagram,
+				ExtendedConnect:     extendedConnect,
+				Other:               maps.Clone(frame.Other),
+			}},
 		})
 	}
 	return frame, nil
@@ -368,21 +403,24 @@ type goAwayFrame struct {
 	StreamID quic.StreamID
 }
 
-func parseGoAwayFrame(r *countingByteReader, l uint64, streamID quic.StreamID, qlogger qlogwriter.Recorder) (*goAwayFrame, error) {
-	frame := &goAwayFrame{}
-	startLen := r.NumRead
-	id, err := quicvarint.Read(r)
-	if err != nil {
-		return nil, err
-	}
-	if r.NumRead-startLen != int(l) {
+func parseGoAwayFrame(r io.Reader, l uint64, headerLen int, streamID quic.StreamID, qlogger qlogwriter.Recorder) (*goAwayFrame, error) {
+	// the payload is a single varint, which is at most 8 bytes long
+	if l > 8 {
 		return nil, errors.New("GOAWAY frame: inconsistent length")
 	}
-	frame.StreamID = quic.StreamID(id)
+	buf := make([]byte, l)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, err
+	}
+	id, n, err := quicvarint.Parse(buf)
+	if err != nil || n != len(buf) {
+		return nil, errors.New("GOAWAY frame: inconsistent length")
+	}
+	frame := &goAwayFrame{StreamID: quic.StreamID(id)}
 	if qlogger != nil {
 		qlogger.RecordEvent(qlog.FrameParsed{
 			StreamID: streamID,
-			Raw:      qlog.RawInfo{Length: r.NumRead, PayloadLength: int(l)},
+			Raw:      qlog.RawInfo{Length: headerLen + int(l), PayloadLength: int(l)},
 			Frame:    qlog.Frame{Frame: qlog.GoAwayFrame{StreamID: frame.StreamID}},
 		})
 	}
@@ -403,20 +441,17 @@ type priorityUpdateFrame struct {
 
 const maxPriorityUpdateFrameSize = 4 << 10
 
-func parsePriorityUpdateFrame(r *countingByteReader, l uint64, streamID quic.StreamID, qlogger qlogwriter.Recorder) (*priorityUpdateFrame, error) {
+func parsePriorityUpdateFrame(r io.Reader, l uint64, headerLen int, streamID quic.StreamID, qlogger qlogwriter.Recorder) (*priorityUpdateFrame, error) {
 	if l > maxPriorityUpdateFrameSize {
 		return nil, fmt.Errorf("unexpected size for PRIORITY_UPDATE frame: %d", l)
 	}
 	buf := make([]byte, l)
 	if _, err := io.ReadFull(r, buf); err != nil {
-		if err == io.ErrUnexpectedEOF {
-			return nil, io.EOF
-		}
 		return nil, err
 	}
 	id, n, err := quicvarint.Parse(buf)
 	if err != nil {
-		return nil, err
+		return nil, errors.New("PRIORITY_UPDATE frame: inconsistent length")
 	}
 	frame := &priorityUpdateFrame{
 		ElementID:          id,
@@ -425,7 +460,7 @@ func parsePriorityUpdateFrame(r *countingByteReader, l uint64, streamID quic.Str
 	if qlogger != nil {
 		qlogger.RecordEvent(qlog.FrameParsed{
 			StreamID: streamID,
-			Raw:      qlog.RawInfo{Length: r.NumRead, PayloadLength: int(l)},
+			Raw:      qlog.RawInfo{Length: headerLen + int(l), PayloadLength: int(l)},
 			Frame: qlog.Frame{Frame: qlog.PriorityUpdateFrame{
 				StreamID:           quic.StreamID(frame.ElementID),
 				PriorityFieldValue: frame.PriorityFieldValue,

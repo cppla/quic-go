@@ -50,6 +50,15 @@ func TestTLSSessionResumption(t *testing.T) {
 		handshakeWithSessionResumption(t, getTLSConfig(), true)
 	})
 
+	t.Run("large session ticket", func(t *testing.T) {
+		sConf := getTLSConfig()
+		sConf.WrapSession = func(cs tls.ConnectionState, ss *tls.SessionState) ([]byte, error) {
+			ss.Extra = append(ss.Extra, make([]byte, 5000))
+			return sConf.EncryptTicket(cs, ss)
+		}
+		handshakeWithSessionResumption(t, sConf, true)
+	})
+
 	t.Run("disabled in tls.Config", func(t *testing.T) {
 		sConf := getTLSConfig()
 		sConf.SessionTicketsDisabled = true
@@ -81,8 +90,6 @@ func handshakeWithSessionResumption(t *testing.T, serverTLSConf *tls.Config, exp
 		defer clientPacketConn2.Close()
 		serverPacketConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.3"), Port: 9002}, settings)
 		defer serverPacketConn.Close()
-
-		require.NoError(t, n.Start())
 
 		server, err := quic.Listen(serverPacketConn, serverTLSConf, getQuicConfig(nil))
 		require.NoError(t, err)

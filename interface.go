@@ -10,6 +10,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/apernet/quic-go/internal/congestion"
 	"github.com/apernet/quic-go/internal/handshake"
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/qlogwriter"
@@ -26,6 +27,18 @@ const (
 	Version1 = protocol.Version1
 	// Version2 is RFC 9369
 	Version2 = protocol.Version2
+)
+
+// CongestionControlAlgorithm is a congestion control algorithm.
+type CongestionControlAlgorithm = congestion.Algorithm
+
+const (
+	// CongestionControlNewReno is NewReno (RFC 9002).
+	CongestionControlNewReno = congestion.AlgorithmNewReno
+	// CongestionControlPrague is Prague (draft-briscoe-iccrg-prague-congestion-control).
+	// Prague requires ECN: NewReno is used if the connection's net.PacketConn doesn't support ECN.
+	// Prague support is experimental, and might change or be removed in future versions.
+	CongestionControlPrague = congestion.AlgorithmPrague
 )
 
 // SupportedVersions returns the support versions, sorted in descending order of preference.
@@ -65,6 +78,10 @@ var ErrWouldBlock = errors.New("operation would block")
 
 // ErrWriteLimitReached is returned by [SendStream.WriteWithLimit] when its limiter prevents accepting the entire slice.
 var ErrWriteLimitReached = errors.New("write limit reached")
+
+// ErrStreamClosed is returned when writing to a stream after [SendStream.Close] was called.
+// Closing a stream also cancels its context with this error as the cause.
+var ErrStreamClosed = errors.New("stream closed")
 
 // QUICVersionContextKey can be used to find out the QUIC version of a TLS handshake from the
 // context returned by [tls.ClientHelloInfo.Context].
@@ -127,17 +144,17 @@ type Config struct {
 	// InitialStreamReceiveWindow is the initial size of the stream-level flow control window for receiving data.
 	// If the application is consuming data quickly enough, the flow control auto-tuning algorithm
 	// will increase the window up to MaxStreamReceiveWindow.
-	// If this value is zero, it will default to 512 KB.
+	// If this value is zero, it will default to 2 MiB.
 	// Values larger than the maximum varint (quicvarint.Max) will be clipped to that value.
 	InitialStreamReceiveWindow uint64
 	// MaxStreamReceiveWindow is the maximum stream-level flow control window for receiving data.
 	// If this value is zero, it will default to 6 MB.
 	// Values larger than the maximum varint (quicvarint.Max) will be clipped to that value.
 	MaxStreamReceiveWindow uint64
-	// InitialConnectionReceiveWindow is the initial size of the stream-level flow control window for receiving data.
+	// InitialConnectionReceiveWindow is the initial size of the connection-level flow control window for receiving data.
 	// If the application is consuming data quickly enough, the flow control auto-tuning algorithm
 	// will increase the window up to MaxConnectionReceiveWindow.
-	// If this value is zero, it will default to 512 KB.
+	// If this value is zero, it will default to 3 MiB.
 	// Values larger than the maximum varint (quicvarint.Max) will be clipped to that value.
 	InitialConnectionReceiveWindow uint64
 	// MaxConnectionReceiveWindow is the connection-level flow control window for receiving data.
@@ -161,6 +178,11 @@ type Config struct {
 	// If set to a negative value, it doesn't allow any unidirectional streams.
 	// Values larger than 2^60 will be clipped to that value.
 	MaxIncomingUniStreams int64
+	// RequireStreamCreditRelease requires the application to release the credit of streams opened by the peer.
+	// By default, the peer is allowed to open a new stream as soon as one of its streams completes.
+	// If set, a completed stream keeps counting towards MaxIncomingStreams and MaxIncomingUniStreams
+	// until the application calls ReleaseStreamCredit on it.
+	RequireStreamCreditRelease bool
 	// KeepAlivePeriod defines whether this peer will periodically send a packet to keep the connection alive.
 	// If set to 0, then no keep alive is sent. Otherwise, the keep alive is sent on that period (or at most
 	// every half of MaxIdleTimeout, whichever is smaller).
@@ -172,7 +194,10 @@ type Config struct {
 	// Under most circumstances, it is not necessary to manually set this value,
 	// since path MTU discovery quickly finds the path's MTU.
 	// If set too high, the path might not support packets of that size, leading to a timeout of the QUIC handshake.
-	// Nonzero values below 1200 are invalid.
+	// If set to 0, it defaults to 1280 bytes and falls back to 1200 bytes if the first write at that size
+	// returns a "message too long" error. An explicitly set value is kept as the lower limit;
+	// a "message too long" error at that size fails the handshake instead.
+	// Nonzero values below 1200 are clamped to 1200.
 	InitialPacketSize uint16
 	// DisablePathMTUDiscovery disables Path MTU Discovery (RFC 8899).
 	// This allows the sending of QUIC packets that fully utilize the available MTU of the path.
@@ -192,9 +217,14 @@ type Config struct {
 	// Enable QUIC Stream Resets with Partial Delivery.
 	// See https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-09.
 	EnableStreamResetPartialDelivery bool
+	// CongestionControl is the congestion control algorithm used for sending.
+	// The default is NewReno.
+	CongestionControl CongestionControlAlgorithm
 
 	Tracer func(ctx context.Context, isClient bool, connID ConnectionID) qlogwriter.Trace
 
+	// MaxDatagramFrameSize limits the size of a received QUIC DATAGRAM frame,
+	// including its frame header. Zero selects the default.
 	MaxDatagramFrameSize int64
 
 	// DisablePathManager disables path manager.
@@ -220,6 +250,8 @@ type Config struct {
 	// and clients without ChromeParrot ignore it. 0-RTT is never enabled.
 	ChromeParrotSessionCache utls.ClientSessionCache
 
+	// The peer's Initial can lower our first flight without imposing an explicit MTU floor.
+	initialPacketSizeHint           uint16
 	reserveConnectionWindowIncrease bool
 }
 
@@ -251,10 +283,12 @@ type ConnectionState struct {
 		// Local is true if support was enabled via Config.EnableStreamResetPartialDelivery.
 		Remote, Local bool
 	}
+	// RequireStreamCreditRelease is true if Config.RequireStreamCreditRelease was set.
+	RequireStreamCreditRelease bool
 	// Used0RTT says if 0-RTT resumption was used.
 	Used0RTT bool
 	// Version is the QUIC version of the QUIC connection.
 	Version Version
-	// GSO says if generic segmentation offload is used.
+	// GSO reports whether generic segmentation offload is enabled on the active path.
 	GSO bool
 }

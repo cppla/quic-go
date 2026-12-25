@@ -24,7 +24,8 @@ func TestSendStreamCancelWriteReleasesLargeSuffix(t *testing.T) {
 		t.Run(fmt.Sprintf("keep-%d", keep), func(t *testing.T) {
 			sender := NewMockStreamSender(gomock.NewController(t))
 			fc := newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount)
-			str := newSendStream(context.Background(), id, sender, fc, true)
+			sender.EXPECT().supportsResetStreamAt().Return(true).AnyTimes()
+			str := newSendStream(context.Background(), id, sender, fc)
 			prefix := make([]byte, sent+keep)
 			for i := range prefix {
 				prefix[i] = byte(i)
@@ -64,7 +65,7 @@ func TestSendStreamCancelWriteReleasesLargeSuffix(t *testing.T) {
 				end := off + len(f.Data)
 				require.LessOrEqual(t, end, len(prefix))
 				require.Equal(t, prefix[off:end], f.Data)
-				require.Equal(t, end < len(prefix), more)
+				require.Equal(t, end < len(prefix), more == sendStateReady)
 				frame.Handler.OnAcked(f)
 				off = end
 			}
@@ -81,7 +82,7 @@ func TestSendStreamRetransmissionDropsDequeuedReferences(t *testing.T) {
 	const id protocol.StreamID = 42
 	sender := NewMockStreamSender(gomock.NewController(t))
 	fc := newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount)
-	str := newSendStream(context.Background(), id, sender, fc, false)
+	str := newSendStream(context.Background(), id, sender, fc)
 	sender.EXPECT().onHasStreamData(id, str)
 	require.NoError(t, str.TryWriteAll(bytes.Repeat([]byte{1}, 1800)))
 	sender.EXPECT().onHasStreamRetransmission(id, str)
@@ -121,7 +122,8 @@ func TestSendStreamShutdownReleasesPendingData(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			sender := NewMockStreamSender(gomock.NewController(t))
 			fc := newTestStreamFlowControllerWithSendWindow(id, protocol.MaxByteCount)
-			str := newSendStream(context.Background(), id, sender, fc, true)
+			sender.EXPECT().supportsResetStreamAt().Return(true).AnyTimes()
+			str := newSendStream(context.Background(), id, sender, fc)
 			sender.EXPECT().onHasStreamData(id, str)
 			require.NoError(t, str.TryWriteAll(make([]byte, 128<<10)))
 			str.SetReliableBoundary()
@@ -172,13 +174,13 @@ func TestSendStreamShutdownReleasesPendingData(t *testing.T) {
 			require.Nil(t, str.queuedResetStreamFrame)
 			f, _, more := str.popStreamFrame(1200, protocol.Version1)
 			require.Nil(t, f.Frame)
-			require.False(t, more)
+			require.Equal(t, sendStateIdle, more)
 			_, err := str.Write([]byte("x"))
 			tryErr := str.TryWriteAll([]byte("x"))
 			for _, got := range []error{err, tryErr} {
 				switch mode {
 				case "closed":
-					require.ErrorContains(t, got, "write on closed stream 42")
+					require.ErrorIs(t, got, ErrStreamClosed)
 				case "open":
 					require.ErrorIs(t, got, shutdown)
 				default:

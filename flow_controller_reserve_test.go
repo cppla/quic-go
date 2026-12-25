@@ -20,10 +20,10 @@ func windowReserveTestConn(t *testing.T, cfg *Config) *Conn {
 		config:      populateConfig(cfg.Clone()),
 		logger:      utils.DefaultLogger,
 		perspective: protocol.PerspectiveClient,
-		peerParams:  &wire.TransportParameters{},
 	}
 	require.NoError(t, validateConfig(c.config))
-	c.preSetup()
+	c.peerParams.Store(&wire.TransportParameters{})
+	c.preSetup(&pathReceiver{})
 	return c
 }
 

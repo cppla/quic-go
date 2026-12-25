@@ -34,7 +34,8 @@ func TestSendStreamStopSendingPreservesResetFinalSize(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := NewMockStreamSender(gomock.NewController(t))
 			fc := newTestStreamFlowControllerWithSendWindow(id, 100)
-			str := newSendStream(context.Background(), id, sender, fc, true)
+			sender.EXPECT().supportsResetStreamAt().Return(true).AnyTimes()
+			str := newSendStream(context.Background(), id, sender, fc)
 			sender.EXPECT().onHasStreamData(id, str).Times(2)
 			_, err := str.Write([]byte("foobar"))
 			require.NoError(t, err)
@@ -73,9 +74,9 @@ func TestSendStreamStopSendingPreservesResetFinalSize(t *testing.T) {
 			if !tc.resetQueued {
 				first.Handler.OnLost(first.Frame)
 			}
-			f, _, more := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
+			f, _, state := str.popStreamFrame(protocol.MaxByteCount, protocol.Version1)
 			require.Nil(t, f.Frame)
-			require.False(t, more)
+			require.Equal(t, sendStateIdle, state)
 
 			sender.EXPECT().onHasStreamControlFrame(id, str)
 			second.Handler.OnLost(second.Frame)
@@ -94,7 +95,8 @@ func TestSendStreamResetStreamAtTruncatedDataHasNoFin(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			sender := NewMockStreamSender(gomock.NewController(t))
 			fc := newTestStreamFlowControllerWithSendWindow(id, 100)
-			str := newSendStream(context.Background(), id, sender, fc, true)
+			sender.EXPECT().supportsResetStreamAt().Return(true).AnyTimes()
+			str := newSendStream(context.Background(), id, sender, fc)
 			sender.EXPECT().onHasStreamData(id, str).Times(3)
 			_, err := str.Write([]byte("foo"))
 			require.NoError(t, err)
@@ -150,7 +152,9 @@ func TestSendStreamPlainResetDoesNotAdoptBufferedBoundary(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := NewMockStreamSender(gomock.NewController(t))
 			fc := newTestStreamFlowControllerWithSendWindow(id, 100)
-			str := newSendStream(context.Background(), id, sender, fc, tc.stopFirst)
+			enabled := tc.stopFirst
+			sender.EXPECT().supportsResetStreamAt().DoAndReturn(func() bool { return enabled }).AnyTimes()
+			str := newSendStream(context.Background(), id, sender, fc)
 			sender.EXPECT().onHasStreamData(id, str)
 			_, err := str.Write([]byte("foobar"))
 			require.NoError(t, err)
@@ -166,7 +170,7 @@ func TestSendStreamPlainResetDoesNotAdoptBufferedBoundary(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, &wire.ResetStreamFrame{StreamID: id, ErrorCode: 42}, reset.Frame)
 			if !tc.stopFirst {
-				str.enableResetStreamAt()
+				enabled = true
 			}
 			str.handleStopSendingFrame(stop)
 			sender.EXPECT().onStreamCompleted(id)

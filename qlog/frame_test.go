@@ -7,6 +7,7 @@ import (
 
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/qerr"
+	"github.com/apernet/quic-go/internal/wire"
 	"github.com/apernet/quic-go/qlogwriter/jsontext"
 
 	"github.com/stretchr/testify/require"
@@ -19,6 +20,10 @@ func check(t *testing.T, f any, expected string) {
 	enc := jsontext.NewEncoder(&buf)
 	require.NoError(t, (Frame{Frame: f}).Encode(enc))
 	require.JSONEq(t, expected, buf.String())
+}
+
+func TestPaddingFrame(t *testing.T) {
+	check(t, &PaddingFrame{Length: 37}, `{"frame_type": "padding", "raw": {"length": 37}}`)
 }
 
 func TestPingFrame(t *testing.T) {
@@ -174,7 +179,7 @@ func TestCryptoFrame(t *testing.T) {
 		`{
 			"frame_type": "crypto",
 			"offset": 1337,
-			"length": 6
+			"raw": {"payload_length": 6}
 		}`,
 	)
 }
@@ -184,7 +189,7 @@ func TestNewTokenFrame(t *testing.T) {
 		&NewTokenFrame{Token: []byte{0xde, 0xad, 0xbe, 0xef}},
 		`{
 			"frame_type": "new_token",
-			"token": {"data": "deadbeef"}
+			"token": {"raw": {"data": "deadbeef"}}
 		}`,
 	)
 }
@@ -208,7 +213,7 @@ func TestStreamFrame(t *testing.T) {
 				"stream_id": 42,
 				"offset": 1337,
 				"fin": true,
-				"length": 9876
+				"raw": {"payload_length": 9876}
 			}`,
 		},
 		{
@@ -222,7 +227,7 @@ func TestStreamFrame(t *testing.T) {
 				"frame_type": "stream",
 				"stream_id": 42,
 				"offset": 1337,
-				"length": 3
+				"raw": {"payload_length": 3}
 			}`,
 		},
 	}
@@ -319,7 +324,6 @@ func TestNewConnectionIDFrame(t *testing.T) {
 			"frame_type": "new_connection_id",
 			"sequence_number": 42,
 			"retire_prior_to": 24,
-			"length": 4,
 			"connection_id": "deadbeef",
 			"stateless_reset_token": "000102030405060708090a0b0c0d0e0f"
 		}`,
@@ -372,23 +376,83 @@ func TestConnectionCloseFrame(t *testing.T) {
 			expected: `{
 				"frame_type": "connection_close",
 				"error_space": "application",
+				"error": "unknown",
 				"error_code": 1337,
-				"raw_error_code": 1337,
 				"reason": "lorem ipsum"
+			}`,
+		},
+		{
+			name: "application error code that is also a transport error code",
+			frame: &ConnectionCloseFrame{
+				IsApplicationError: true,
+				ErrorCode:          0,
+			},
+			expected: `{
+				"frame_type": "connection_close",
+				"error_space": "application",
+				"error": "unknown",
+				"error_code": 0,
+				"reason": ""
 			}`,
 		},
 		{
 			name: "transport error code",
 			frame: &ConnectionCloseFrame{
 				ErrorCode:    uint64(qerr.FlowControlError),
+				FrameType:    0xa,
 				ReasonPhrase: "lorem ipsum",
 			},
 			expected: `{
 				"frame_type": "connection_close",
 				"error_space": "transport",
-				"error_code": "flow_control_error",
-				"raw_error_code": 3,
-				"reason": "lorem ipsum"
+				"error": "flow_control_error",
+				"reason": "lorem ipsum",
+				"trigger_frame_type": "stream"
+			}`,
+		},
+		{
+			name: "unknown transport error code and frame type",
+			frame: &ConnectionCloseFrame{
+				ErrorCode: 0x42,
+				FrameType: 0x42,
+			},
+			expected: `{
+				"frame_type": "connection_close",
+				"error_space": "transport",
+				"error": "unknown",
+				"error_code": 66,
+				"reason": "",
+				"trigger_frame_type": "unknown",
+				"trigger_frame_type_value": 66
+			}`,
+		},
+		{
+			name: "crypto error",
+			frame: &ConnectionCloseFrame{
+				ErrorCode: 0x12a,
+				FrameType: uint64(wire.FrameTypeCrypto),
+			},
+			expected: `{
+				"frame_type": "connection_close",
+				"error_space": "transport",
+				"error": "crypto_error_0x12a",
+				"reason": "",
+				"trigger_frame_type": "crypto"
+			}`,
+		},
+		{
+			name: "reason that is not UTF-8",
+			frame: &ConnectionCloseFrame{
+				ErrorCode:    uint64(qerr.ProtocolViolation),
+				ReasonPhrase: "foo\xffbar",
+			},
+			expected: `{
+				"frame_type": "connection_close",
+				"error_space": "transport",
+				"error": "protocol_violation",
+				"reason_bytes": "666f6fff626172",
+				"trigger_frame_type": "unknown",
+				"trigger_frame_type_value": 0
 			}`,
 		},
 	}
@@ -414,7 +478,7 @@ func TestDatagramFrame(t *testing.T) {
 		&DatagramFrame{Length: 1337},
 		`{
 			"frame_type": "datagram",
-			"length": 1337
+			"raw": {"payload_length": 1337}
 		}`,
 	)
 }

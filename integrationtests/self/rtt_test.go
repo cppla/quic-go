@@ -89,6 +89,7 @@ func TestDownloadWithFixedRTT(t *testing.T) {
 
 				checkRTTs := func(stats quic.ConnectionStats) {
 					t.Helper()
+					require.NotZero(t, stats.CongestionWindow)
 					require.GreaterOrEqual(t, stats.SmoothedRTT, rtt)
 					require.GreaterOrEqual(t, stats.MinRTT, rtt)
 					require.LessOrEqual(t, stats.SmoothedRTT, rtt+time.Millisecond)
@@ -121,7 +122,6 @@ func TestDownloadWithReordering(t *testing.T) {
 				}
 				clientConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.1"), Port: 9001}, settings)
 				serverConn := n.NewEndpoint(&net.UDPAddr{IP: net.ParseIP("1.0.0.2"), Port: 9002}, settings)
-				require.NoError(t, n.Start())
 				defer func() {
 					require.NoError(t, clientConn.Close())
 					require.NoError(t, serverConn.Close())

@@ -2,7 +2,9 @@ package ackhandler
 
 import (
 	"testing"
+	"time"
 
+	"github.com/apernet/quic-go/internal/monotime"
 	"github.com/apernet/quic-go/internal/protocol"
 	"github.com/apernet/quic-go/internal/utils"
 	"github.com/apernet/quic-go/qlog"
@@ -15,7 +17,7 @@ import (
 func getAckedPackets(pns ...protocol.PacketNumber) []packetWithPacketNumber {
 	var packets []packetWithPacketNumber
 	for _, p := range pns {
-		packets = append(packets, packetWithPacketNumber{PacketNumber: p})
+		packets = append(packets, packetWithPacketNumber{PacketNumber: p, packet: &packet{}})
 	}
 	return packets
 }
@@ -29,7 +31,7 @@ func sendECNTestingPackets(t *testing.T, ecnTracker *ecnTracker, recorder *event
 		require.Equal(t, protocol.ECT0, ecnTracker.Mode())
 		// do this twice to make sure only sent packets are counted
 		require.Equal(t, protocol.ECT0, ecnTracker.Mode())
-		ecnTracker.SentPacket(i, protocol.ECT0)
+		ecnTracker.SentPacket(monotime.Now(), i, protocol.ECT0)
 	}
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateTesting}},
@@ -37,7 +39,7 @@ func sendECNTestingPackets(t *testing.T, ecnTracker *ecnTracker, recorder *event
 	)
 	require.Equal(t, protocol.ECT0, ecnTracker.Mode())
 	recorder.Clear()
-	ecnTracker.SentPacket(9, protocol.ECT0)
+	ecnTracker.SentPacket(monotime.Now(), 9, protocol.ECT0)
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateUnknown}},
 		recorder.Events(),
@@ -50,14 +52,14 @@ func sendECNTestingPackets(t *testing.T, ecnTracker *ecnTracker, recorder *event
 // ECN validation fails if *all* ECN testing packets are lost.
 func TestECNTestingPacketsLoss(t *testing.T) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 
 	// send non-testing packets
 	for i := range protocol.PacketNumber(10) {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
-		ecnTracker.SentPacket(10+i, protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), 10+i, protocol.ECNNon)
 	}
 
 	// lose all but one packet
@@ -87,18 +89,18 @@ func TestECNTestingPacketsLoss(t *testing.T) {
 // This applies even if that happens before all testing packets have been sent out.
 func TestECNValidationInTestingState(t *testing.T) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	for i := range 5 {
 		require.Equal(t, protocol.ECT0, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECT0)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECT0)
 	}
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateTesting}},
 		eventRecorder.Events(),
 	)
 	eventRecorder.Clear()
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(3), 1, 0, 0))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(3), 1, 0, 0))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateCapable}},
 		eventRecorder.Events(),
@@ -107,7 +109,7 @@ func TestECNValidationInTestingState(t *testing.T) {
 	// make sure we continue sending ECT(0) packets
 	for i := 5; i < 100; i++ {
 		require.Equal(t, protocol.ECT0, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECT0)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECT0)
 	}
 }
 
@@ -115,23 +117,40 @@ func TestECNValidationInTestingState(t *testing.T) {
 // once an acknowledgment for any testing packet is received.
 func TestECNValidationInUnknownState(t *testing.T) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 
 	for i := range protocol.PacketNumber(10) {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
 		pn := 10 + i
-		ecnTracker.SentPacket(pn, protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), pn, protocol.ECNNon)
 		// lose some packets to make sure this doesn't influence the outcome.
 		if i%2 == 0 {
 			ecnTracker.LostPacket(pn)
 		}
 	}
 	require.Empty(t, eventRecorder.Events())
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(7), 1, 0, 0))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(7), 1, 0, 0))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateCapable}},
+		eventRecorder.Events(),
+	)
+}
+
+func TestECNPathProbe(t *testing.T) {
+	var eventRecorder events.Recorder
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
+	require.Equal(t, protocol.ECT0, ecnTracker.Mode())
+	ecnTracker.SentPacket(monotime.Now(), 0, protocol.ECT0)
+	// path probes are sent without ECN marking, and aren't passed to the ECN tracker
+	probe := packetWithPacketNumber{PacketNumber: 1, packet: &packet{IsPathProbePacket: true}}
+	require.Zero(t, ecnTracker.HandleNewlyAcked(append(getAckedPackets(0), probe), 1, 0, 0))
+	require.Equal(t,
+		[]qlogwriter.Event{
+			qlog.ECNStateUpdated{State: qlog.ECNStateTesting},
+			qlog.ECNStateUpdated{State: qlog.ECNStateCapable},
+		},
 		eventRecorder.Events(),
 	)
 }
@@ -140,6 +159,10 @@ func TestECNValidationFailures(t *testing.T) {
 	t.Run("ECN bleaching", func(t *testing.T) {
 		// this ACK doesn't contain any ECN counts
 		testECNValidationFailure(t, getAckedPackets(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), 0, 0, 0, ecnFailedNoECNCounts)
+	})
+
+	t.Run("ECN bleaching of the last testing packet", func(t *testing.T) {
+		testECNValidationFailure(t, getAckedPackets(9), 0, 0, 0, ecnFailedNoECNCounts)
 	})
 
 	t.Run("wrong ECN code point", func(t *testing.T) {
@@ -160,15 +183,15 @@ func testECNValidationFailure(
 	expectedTrigger string,
 ) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 	for i := 10; i < 20; i++ {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECNNon)
 	}
 
-	require.False(t, ecnTracker.HandleNewlyAcked(ackedPackets, ect0, ect1, ecnce))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(ackedPackets, ect0, ect1, ecnce))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateFailed, Trigger: expectedTrigger}},
 		eventRecorder.Events(),
@@ -177,16 +200,16 @@ func testECNValidationFailure(
 
 func TestECNValidationNotEnoughECNCounts(t *testing.T) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 	for i := 10; i < 20; i++ {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECNNon)
 	}
 	require.Empty(t, eventRecorder.Events())
 	// First only acknowledge some packets sent with ECN marks.
-	require.True(t, ecnTracker.HandleNewlyAcked(getAckedPackets(1, 2, 3, 12), 2, 0, 1))
+	require.EqualValues(t, 1, ecnTracker.HandleNewlyAcked(getAckedPackets(1, 2, 3, 12), 2, 0, 1))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateCapable}},
 		eventRecorder.Events(),
@@ -195,7 +218,7 @@ func TestECNValidationNotEnoughECNCounts(t *testing.T) {
 
 	// Now acknowledge some more packets sent with ECN marks, but don't increase the counters enough.
 	// This ACK acknowledges 3 more ECN-marked packets, but the counters only increase by 2.
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(4, 5, 6, 15), 3, 0, 2))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(4, 5, 6, 15), 3, 0, 2))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateFailed, Trigger: ecnFailedTooFewECNCounts}},
 		eventRecorder.Events(),
@@ -204,15 +227,15 @@ func TestECNValidationNotEnoughECNCounts(t *testing.T) {
 
 func TestECNNonsensicalECNCountDecrease(t *testing.T) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 	for i := 10; i < 20; i++ {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECNNon)
 	}
 	require.Empty(t, eventRecorder.Events())
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(1, 2, 3, 12), 3, 0, 0))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(1, 2, 3, 12), 3, 0, 0))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateCapable}},
 		eventRecorder.Events(),
@@ -220,7 +243,7 @@ func TestECNNonsensicalECNCountDecrease(t *testing.T) {
 	eventRecorder.Clear()
 
 	// Now acknowledge some more packets, but decrease the ECN counts. Obviously, this doesn't make any sense.
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(4, 5, 6, 13), 2, 0, 0))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(4, 5, 6, 13), 2, 0, 0))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateFailed, Trigger: ecnFailedDecreasedECNCounts}},
 		eventRecorder.Events(),
@@ -228,24 +251,24 @@ func TestECNNonsensicalECNCountDecrease(t *testing.T) {
 	eventRecorder.Clear()
 
 	// make sure that new ACKs are ignored
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(7, 8, 9, 14), 5, 0, 0))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(7, 8, 9, 14), 5, 0, 0))
 	require.Empty(t, eventRecorder.Events())
 }
 
 func TestECNACKReordering(t *testing.T) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 	for i := 10; i < 20; i++ {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECNNon)
 	}
 	require.Empty(t, eventRecorder.Events())
 
 	// The ACK contains more ECN counts than it acknowledges packets.
 	// This can happen if ACKs are lost / reordered.
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(1, 2, 3, 12), 8, 0, 0))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(1, 2, 3, 12), 8, 0, 0))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateCapable}},
 		eventRecorder.Events(),
@@ -255,21 +278,21 @@ func TestECNACKReordering(t *testing.T) {
 // Mangling is detected if all testing packets are marked CE.
 func TestECNManglingAllPacketsMarkedCE(t *testing.T) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 	for i := 10; i < 20; i++ {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECNNon)
 	}
 
 	// ECN capability not confirmed yet, therefore CE marks are not regarded as congestion events
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(0, 1, 2, 3), 0, 0, 4))
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(4, 5, 6, 10, 11, 12), 0, 0, 7))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(0, 1, 2, 3), 0, 0, 4))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(4, 5, 6, 10, 11, 12), 0, 0, 7))
 	require.Empty(t, eventRecorder.Events())
 
 	// With the next ACK, all testing packets will now have been marked CE.
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(7, 8, 9, 13), 0, 0, 10))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(7, 8, 9, 13), 0, 0, 10))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateFailed, Trigger: ecnFailedManglingDetected}},
 		eventRecorder.Events(),
@@ -288,12 +311,12 @@ func TestECNManglingSomePacketsLostSomeMarkedCE(t *testing.T) {
 
 func testECNManglingSomePacketsLostSomeMarkedCE(t *testing.T, packetLossFirst bool) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 	for i := 10; i < 20; i++ {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECNNon)
 	}
 	// Lose a few packets.
 	if packetLossFirst {
@@ -302,10 +325,10 @@ func testECNManglingSomePacketsLostSomeMarkedCE(t *testing.T, packetLossFirst bo
 		ecnTracker.LostPacket(2)
 	}
 	// ECN capability not confirmed yet, therefore CE marks are not regarded as congestion events
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(3, 4, 5, 6, 7, 8), 0, 0, 6))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(3, 4, 5, 6, 7, 8), 0, 0, 6))
 	require.Empty(t, eventRecorder.Events())
 	// By CE-marking the last unacknowledged testing packets, we should detect the mangling.
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(9), 0, 0, 7))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(9), 0, 0, 7))
 	if packetLossFirst {
 		require.Equal(t,
 			[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateFailed, Trigger: ecnFailedManglingDetected}},
@@ -329,25 +352,77 @@ func testECNManglingSomePacketsLostSomeMarkedCE(t *testing.T, packetLossFirst bo
 
 func TestECNCongestionDetection(t *testing.T) {
 	var eventRecorder events.Recorder
-	ecnTracker := newECNTracker(utils.DefaultLogger, &eventRecorder)
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
 
 	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
 	for i := 10; i < 20; i++ {
 		require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
-		ecnTracker.SentPacket(protocol.PacketNumber(i), protocol.ECNNon)
+		ecnTracker.SentPacket(monotime.Now(), protocol.PacketNumber(i), protocol.ECNNon)
 	}
 	// Receive one CE count.
-	require.True(t, ecnTracker.HandleNewlyAcked(getAckedPackets(1, 2, 3, 12), 2, 0, 1))
+	require.EqualValues(t, 1, ecnTracker.HandleNewlyAcked(getAckedPackets(1, 2, 3, 12), 2, 0, 1))
 	require.Equal(t,
 		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateCapable}},
 		eventRecorder.Events(),
 	)
 
 	// No increase in CE. No congestion.
-	require.False(t, ecnTracker.HandleNewlyAcked(getAckedPackets(4, 5, 6, 13), 5, 0, 1))
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(4, 5, 6, 13), 5, 0, 1))
 	eventRecorder.Clear()
 
 	// Increase in CE. More congestion.
-	require.True(t, ecnTracker.HandleNewlyAcked(getAckedPackets(7, 8, 9, 14), 7, 0, 2))
+	require.EqualValues(t, 1, ecnTracker.HandleNewlyAcked(getAckedPackets(7, 8, 9, 14), 7, 0, 2))
 	require.Empty(t, eventRecorder.Events())
+}
+
+func TestECNPathMigration(t *testing.T) {
+	var eventRecorder events.Recorder
+	ecnTracker := newECNTracker(protocol.ECT0, utils.DefaultLogger, &eventRecorder)
+
+	// ECN is validated on the first path, with testing packets 5 to 9 still in flight
+	sendECNTestingPackets(t, ecnTracker, &eventRecorder)
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(0, 1, 2, 3, 4), 5, 0, 0))
+	eventRecorder.Clear()
+
+	now := monotime.Now()
+	ecnTracker.MigratedPath(now.Add(time.Second))
+	require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
+	ecnTracker.SentPacket(now, 10, protocol.ECNNon)
+	require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
+	ecnTracker.SentPacket(now.Add(time.Second), 11, protocol.ECNNon)
+	// CE marks for packets sent on the old path are not treated as congestion
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(10), 5, 0, 2))
+	require.Equal(t, protocol.ECNNon, ecnTracker.Mode())
+	// packet 11 was sent after the old path drained: its ACK reports the ECN counts for all packets sent on the old path
+	require.Zero(t, ecnTracker.HandleNewlyAcked(getAckedPackets(11), 5, 0, 5))
+	require.Empty(t, eventRecorder.Events())
+
+	for pn := protocol.PacketNumber(12); pn < 22; pn++ {
+		require.Equal(t, protocol.ECT0, ecnTracker.Mode())
+		ecnTracker.SentPacket(now.Add(time.Second), pn, protocol.ECT0)
+	}
+	require.Equal(t,
+		[]qlogwriter.Event{
+			qlog.ECNStateUpdated{State: qlog.ECNStateTesting},
+			qlog.ECNStateUpdated{State: qlog.ECNStateUnknown},
+		},
+		eventRecorder.Events(),
+	)
+	eventRecorder.Clear()
+	// 9 of the 10 testing packets are CE-marked: not mangling, but congestion
+	require.EqualValues(t, 9, ecnTracker.HandleNewlyAcked(getAckedPackets(12, 13, 14, 15, 16, 17, 18, 19, 20, 21), 6, 0, 14))
+	require.Equal(t,
+		[]qlogwriter.Event{qlog.ECNStateUpdated{State: qlog.ECNStateCapable}},
+		eventRecorder.Events(),
+	)
+}
+
+func TestECNValidationECT1(t *testing.T) {
+	ecnTracker := newECNTracker(protocol.ECT1, utils.DefaultLogger, nil)
+	for pn := range protocol.PacketNumber(10) {
+		require.Equal(t, protocol.ECT1, ecnTracker.Mode())
+		ecnTracker.SentPacket(monotime.Now(), pn, protocol.ECT1)
+	}
+	require.EqualValues(t, 1, ecnTracker.HandleNewlyAcked(getAckedPackets(0, 1, 2), 0, 2, 1))
+	require.Equal(t, protocol.ECT1, ecnTracker.Mode())
 }
